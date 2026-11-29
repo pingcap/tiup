@@ -14,6 +14,7 @@
 package spec
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -463,4 +464,115 @@ func TestTopologyMergeKeepsGrafanaEntryCleanups(t *testing.T) {
 			require.Equal(t, test.added, merged.Grafanas)
 		})
 	}
+}
+
+func TestClearGrafanaEntryCleanups(t *testing.T) {
+	// Clearing the record edits the metadata as YAML, without decoding the
+	// topology. The rest of the file has to come out as TiUP writes it, whether
+	// or not the topology passes validation.
+	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
+	require.NoError(t, Initialize("cluster"))
+	record := []*GrafanaEntryCleanup{{Host: "2001:db8::1", Port: 3000}, {Host: "removed", Port: 3001}}
+	load := func(t *testing.T, file string) *Specification {
+		topology := &Specification{}
+		require.NoError(t, ParseTopologyYaml("../../../tests/tiup-cluster/topo/"+file, topology))
+		return topology
+	}
+	for _, test := range []struct {
+		name     string
+		topology func(t *testing.T) *Specification
+	}{
+		{name: "full topology", topology: func(t *testing.T) *Specification { return load(t, "full.yaml") }},
+		{name: "TLS cluster", topology: func(t *testing.T) *Specification { return load(t, "full_tls.yaml") }},
+		{name: "strings that need quoting", topology: func(*testing.T) *Specification {
+			return &Specification{
+				Grafanas: []*GrafanaSpec{
+					{Host: "n1", Port: 3000, Password: "p@ss: 'w' \"d\"\n#x", RootURL: "http://x/%{id}",
+						Config: map[string]string{"auth.generic_oauth.client_secret": "s3cr3t: #x"}},
+					{Host: "2001:db8::2", Port: 3001},
+				},
+				TiKVServers: []*TiKVSpec{{Host: "n1", Port: 20160, StatusPort: 20180,
+					Config: map[string]any{"labels": map[string]any{"host": "a b"}}}},
+			}
+		}},
+		// TiSpark workers without a master is one of the errors that commands
+		// such as scale-in tolerate, to let an operator repair the cluster.
+		{name: "topology that fails validation", topology: func(*testing.T) *Specification {
+			return &Specification{
+				TiDBServers:    []*TiDBSpec{{Host: "n1", Port: 4000}},
+				TiSparkWorkers: []*TiSparkWorkerSpec{{Host: "w1", Port: 7078}},
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withRecord := &ClusterMeta{User: "tidb", Version: "v8.5.6", Topology: test.topology(t)}
+			withRecord.Topology.PendingGrafanaEntryCleanups = record
+			require.NoError(t, SaveClusterMeta("with", withRecord))
+			withoutRecord := *withRecord
+			topology := *withRecord.Topology
+			topology.PendingGrafanaEntryCleanups = nil
+			withoutRecord.Topology = &topology
+			require.NoError(t, SaveClusterMeta("without", &withoutRecord))
+
+			require.NoError(t, ClearGrafanaEntryCleanups("with"))
+			cleared, err := os.ReadFile(GetSpecManager().Path("with", metaFileName))
+			require.NoError(t, err)
+			want, err := os.ReadFile(GetSpecManager().Path("without", metaFileName))
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(cleared), "only the record may differ from the saved metadata")
+		})
+	}
+
+	backups, err := os.ReadDir(GetSpecManager().Path("with", BackupDirName))
+	require.NoError(t, err)
+	// Without a record nothing is written: a write would leave a backup behind.
+	require.NoError(t, ClearGrafanaEntryCleanups("with"))
+	after, err := os.ReadDir(GetSpecManager().Path("with", BackupDirName))
+	require.NoError(t, err)
+	require.Len(t, after, len(backups))
+
+	// A metadata that is not YAML is reported and left as it is.
+	broken := GetSpecManager().Path("broken", metaFileName)
+	require.NoError(t, os.MkdirAll(GetSpecManager().Path("broken"), 0755))
+	require.NoError(t, os.WriteFile(broken, []byte("topology: ["), 0644))
+	require.Error(t, ClearGrafanaEntryCleanups("broken"))
+	left, err := os.ReadFile(broken)
+	require.NoError(t, err)
+	require.Equal(t, "topology: [", string(left))
+	// So is one that does not exist.
+	require.Error(t, ClearGrafanaEntryCleanups("missing"))
+}
+
+func TestClearGrafanaEntryCleanupsKeepsUnknownKeys(t *testing.T) {
+	// A newer TiUP may have written keys this version does not know. Decoding
+	// the topology to drop the record would lose them; editing the file as
+	// YAML leaves them in.
+	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
+	require.NoError(t, Initialize("cluster"))
+	withRecord := &ClusterMeta{User: "tidb", Topology: &Specification{
+		TiDBServers:                 []*TiDBSpec{{Host: "n1", Port: 4000}},
+		PendingGrafanaEntryCleanups: []*GrafanaEntryCleanup{{Host: "removed", Port: 3000}},
+	}}
+	require.NoError(t, SaveClusterMeta("with", withRecord))
+	withoutRecord := *withRecord
+	topology := *withRecord.Topology
+	topology.PendingGrafanaEntryCleanups = nil
+	withoutRecord.Topology = &topology
+	require.NoError(t, SaveClusterMeta("without", &withoutRecord))
+
+	// A key under `topology:` written by a newer version, in both files.
+	addKey := func(cluster string) []byte {
+		data, err := os.ReadFile(GetSpecManager().Path(cluster, metaFileName))
+		require.NoError(t, err)
+		withKey := bytes.Replace(data, []byte("topology:\n"), []byte("topology:\n    written_by_a_newer_version: keep\n"), 1)
+		require.NotEqual(t, data, withKey)
+		return withKey
+	}
+	metaFile := GetSpecManager().Path("with", metaFileName)
+	require.NoError(t, os.WriteFile(metaFile, addKey("with"), 0644))
+
+	require.NoError(t, ClearGrafanaEntryCleanups("with"))
+	cleared, err := os.ReadFile(metaFile)
+	require.NoError(t, err)
+	require.Equal(t, string(addKey("without")), string(cleared))
 }

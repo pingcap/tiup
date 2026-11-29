@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tiup/pkg/meta"
 	"github.com/pingcap/tiup/pkg/utils"
 	"gopkg.in/ini.v1"
+	"gopkg.in/yaml.v3"
 )
 
 // GrafanaSpec represents the Grafana topology specification in topology.yaml
@@ -82,8 +83,9 @@ type GrafanaSpec struct {
 //     maintains. This holds for a removal that leaves a Grafana managed no
 //     less than for the last one.
 //   - A refresh drops the records once it has committed
-//     (task.UpdateTopology.settleGrafanaEntryCleanups), whether it wrote the
-//     entry of a Grafana still managed or deleted the leftover.
+//     (task.UpdateTopology.settleGrafanaEntryCleanups, by
+//     ClearGrafanaEntryCleanups), whether it wrote the entry of a Grafana
+//     still managed or deleted the leftover.
 //
 // Between commands, the metadata carries a record only while a cleanup is
 // still owed. It is a note for TiUP alone, not a managed instance, and carries
@@ -110,6 +112,61 @@ func HostKey(host string) string {
 // written for the instance this cleanup belongs to.
 func (c *GrafanaEntryCleanup) Matches(ip string, port int) bool {
 	return HostKey(c.Host) == HostKey(ip) && c.Port == port
+}
+
+// ClearGrafanaEntryCleanups drops the pending entry cleanups from the saved
+// topology of a cluster and leaves the rest of its metadata as it is written.
+//
+// The file is edited as YAML rather than through ClusterMetadata, which decodes
+// and validates the topology: scale-in, scale-out, prune and start run on a
+// topology that fails validation, so that an operator can repair it, and the
+// record of a refresh that has committed is to be dropped on such a cluster as
+// well. Nothing is written when the saved topology carries no record.
+func ClearGrafanaEntryCleanups(clusterName string) error {
+	manager := GetSpecManager()
+	metaFile := manager.Path(clusterName, metaFileName)
+	data, err := os.ReadFile(metaFile)
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return errors.AddStack(err)
+	}
+	if !dropGrafanaEntryCleanups(&document) {
+		return nil
+	}
+	if data, err = yaml.Marshal(&document); err != nil {
+		return errors.AddStack(err)
+	}
+	backupDir := manager.Path(clusterName, BackupDirName)
+	if err := utils.MkdirAll(backupDir, 0755); err != nil {
+		return errors.AddStack(err)
+	}
+	return utils.SaveFileWithBackup(metaFile, data, backupDir)
+}
+
+// dropGrafanaEntryCleanups removes the entry cleanups from the topology of a
+// metadata document, and reports whether it held any.
+func dropGrafanaEntryCleanups(document *yaml.Node) bool {
+	if document.Kind != yaml.DocumentNode || len(document.Content) != 1 ||
+		document.Content[0].Kind != yaml.MappingNode {
+		return false
+	}
+	metadata := document.Content[0]
+	for i := 0; i+1 < len(metadata.Content); i += 2 {
+		key, topology := metadata.Content[i], metadata.Content[i+1]
+		if key.Value != "topology" || topology.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(topology.Content); j += 2 {
+			if topology.Content[j].Value == "pending_grafana_entry_cleanups" {
+				topology.Content = append(topology.Content[:j], topology.Content[j+2:]...)
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Role returns the component role of the instance

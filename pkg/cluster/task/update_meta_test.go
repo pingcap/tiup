@@ -122,33 +122,47 @@ func TestSettleGrafanaEntryCleanups(t *testing.T) {
 	require.Nil(t, metadata.Topology.PendingGrafanaEntryCleanups)
 }
 
-func TestSettleGrafanaEntryCleanupsKeepsRefreshFromUnreadableMetadata(t *testing.T) {
+func TestSettleGrafanaEntryCleanupsOnTopologyThatFailsValidation(t *testing.T) {
 	// Scale-in, scale-out and prune run on a topology that fails validation,
-	// so that an operator can repair it. Once the refresh has committed, the
-	// metadata read only to drop a record must neither fail the refresh nor be
-	// rewritten from what a failed read left: the record stays, and the next
-	// refresh settles it.
+	// so that an operator can repair it. The record is dropped on such a
+	// cluster as well: one left behind after its entry is gone would let a
+	// later refresh delete an entry an operator writes at the removed
+	// instance's address.
 	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
 	require.NoError(t, spec.Initialize("cluster"))
 	// TiSpark workers without a master is one of the tolerated errors.
-	invalid := &spec.ClusterMeta{User: "tidb", Topology: &spec.Specification{
+	withRecord := &spec.ClusterMeta{User: "tidb", Topology: &spec.Specification{
 		TiSparkWorkers:              []*spec.TiSparkWorkerSpec{{Host: "w1", Port: 7078}},
 		PendingGrafanaEntryCleanups: []*spec.GrafanaEntryCleanup{{Host: "removed", Port: 3000}},
 	}}
-	require.NoError(t, spec.SaveClusterMeta("test", invalid))
+	require.NoError(t, spec.SaveClusterMeta("test", withRecord))
 	_, err := spec.ClusterMetadata("test")
 	require.ErrorIs(t, err, spec.ErrNoTiSparkMaster)
-	metaFile := spec.GetSpecManager().Path("test", "meta.yaml")
-	before, err := os.ReadFile(metaFile)
-	require.NoError(t, err)
+	withoutRecord := *withRecord
+	topology := *withRecord.Topology
+	topology.PendingGrafanaEntryCleanups = nil
+	withoutRecord.Topology = &topology
+	require.NoError(t, spec.SaveClusterMeta("settled", &withoutRecord))
 
-	require.NoError(t, (&UpdateTopology{cluster: "test", metadata: invalid}).settleGrafanaEntryCleanups(context.Background()))
-	after, err := os.ReadFile(metaFile)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
+	require.NoError(t, (&UpdateTopology{cluster: "test", metadata: withRecord}).settleGrafanaEntryCleanups(context.Background()))
 
-	// A metadata that cannot be read at all does not fail the refresh either.
+	cleared, err := os.ReadFile(spec.GetSpecManager().Path("test", "meta.yaml"))
+	require.NoError(t, err)
+	want, err := os.ReadFile(spec.GetSpecManager().Path("settled", "meta.yaml"))
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(cleared), "the topology is left as it was, without the record")
+	// The refresh ends without the record in memory as well.
+	require.Nil(t, withRecord.Topology.PendingGrafanaEntryCleanups)
+
+	// A metadata that cannot be read or edited does not fail the refresh, which
+	// has committed already: the next refresh settles the record.
 	require.NoError(t, (&UpdateTopology{
 		cluster: "missing", metadata: &spec.ClusterMeta{Topology: &spec.Specification{}},
+	}).settleGrafanaEntryCleanups(context.Background()))
+	broken := spec.GetSpecManager().Path("broken", "meta.yaml")
+	require.NoError(t, os.MkdirAll(spec.GetSpecManager().Path("broken"), 0755))
+	require.NoError(t, os.WriteFile(broken, []byte("topology: ["), 0644))
+	require.NoError(t, (&UpdateTopology{
+		cluster: "broken", metadata: &spec.ClusterMeta{Topology: &spec.Specification{}},
 	}).settleGrafanaEntryCleanups(context.Background()))
 }

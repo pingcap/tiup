@@ -65,9 +65,9 @@ func (u *UpdateTopology) Execute(ctx context.Context) error {
 	var instances []spec.Instance
 
 	ops, instances = updateInstancesAndOps(ops, instances, deleted, (&spec.MonitorComponent{Topology: topo}).Instances(), "prometheus")
-	// The entry is read from etcd, and the metadata read back, only while a
-	// cleanup is owed. updateGrafanaAndOps decides both and hands back the
-	// entry to delete, the only one this refresh may delete.
+	// The entry is read from etcd, and the record dropped from the metadata,
+	// only while a cleanup is owed. updateGrafanaAndOps decides both and hands
+	// back the entry to delete, the only one this refresh may delete.
 	var owed bool
 	var cleanup *topologyEntry
 	ops, instances, owed, cleanup, err = updateGrafanaAndOps(ops, instances, deleted, (&spec.GrafanaComponent{Topology: topo}).Instances(),
@@ -261,30 +261,22 @@ func readTopologyEntry(ctx context.Context, client *clientv3.Client, component s
 // left behind would only let a later refresh delete an entry someone wrote at
 // the removed instance's former address.
 //
-// The record is read back from disk, not from the in-memory topology: during a
-// scale-in that one still lists the removed instance and predates the record
-// UpdateMeta has just saved. It is cleared there as well, since a reload saves
-// the in-memory topology back once the refresh is done.
+// The record is dropped from the saved metadata, where UpdateMeta has just put
+// it: the in-memory topology still lists the removed instance and predates
+// it. It is cleared there as well, since a reload saves the in-memory topology
+// back once the refresh is done.
 //
-// A metadata that cannot be read does not fail the refresh, which has
-// committed already, and is not rewritten from what was read: commands such as
-// scale-in and prune run on a topology that fails validation, so that an
-// operator can repair it, and such a topology says nothing about the record.
-// The record stays then, and the next refresh settles it.
+// Dropping the record is bookkeeping after the fact. A metadata that cannot be
+// read or rewritten does not fail the refresh, which has committed already:
+// the record stays then, and the next refresh settles it.
 func (u *UpdateTopology) settleGrafanaEntryCleanups(ctx context.Context) error {
 	u.metadata.Topology.PendingGrafanaEntryCleanups = nil
-	metadata, err := spec.ClusterMetadata(u.cluster)
-	if err != nil {
+	if err := spec.ClearGrafanaEntryCleanups(u.cluster); err != nil {
 		if logger, ok := ctx.Value(logprinter.ContextKeyLogger).(*logprinter.Logger); ok {
 			logger.Debugf("The pending Grafana entry cleanups were not dropped, the next topology refresh retries: %v", err)
 		}
-		return nil
 	}
-	if metadata.Topology == nil || len(metadata.Topology.PendingGrafanaEntryCleanups) == 0 {
-		return nil
-	}
-	metadata.Topology.PendingGrafanaEntryCleanups = nil
-	return spec.SaveClusterMeta(u.cluster, metadata)
+	return nil
 }
 
 // updateTopologyOp receive an alertmanager, prometheus or grafana instance, and return an operation
