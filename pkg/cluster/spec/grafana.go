@@ -65,9 +65,9 @@ type GrafanaSpec struct {
 	UseVMAsDatasource bool                 `yaml:"use_vm_as_datasource,omitempty" validate:"use_vm_as_datasource:editable"`
 }
 
-// GrafanaEntryCleanup records that TiUP removed the managed Grafana at this
-// address, and that no topology refresh has committed since. The rule it
-// serves is documented in task.updateGrafanaAndOps.
+// GrafanaEntryCleanup records the discovery entry TiUP wrote for a managed
+// Grafana it removed, and that no topology refresh has committed since. The
+// rule it serves is documented in task.updateGrafanaAndOps.
 //
 // The rule needs the record because, once no Grafana is managed, a refresh
 // must leave the entry alone unless it is the leftover of an instance TiUP
@@ -88,11 +88,17 @@ type GrafanaSpec struct {
 //     still managed or deleted the leftover.
 //
 // Between commands, the metadata carries a record only while a cleanup is
-// still owed. It is a note for TiUP alone, not a managed instance, and carries
-// the address and nothing else.
+// still owed. Should one outlive its entry after all, because the metadata
+// could not be rewritten or a refresh was cut off once it had committed, the
+// next refresh settles it at the cost of one read of the entry: an entry is
+// deleted only if it is the one recorded, address and deploy path, so one
+// written by somebody else in the meantime is left alone, at that address no
+// less than anywhere else. The record is a note for TiUP alone, not a managed
+// instance, and carries nothing beyond the entry it stands for.
 type GrafanaEntryCleanup struct {
-	Host string `yaml:"host,omitempty"`
-	Port int    `yaml:"port,omitempty"`
+	Host      string `yaml:"host,omitempty"`
+	Port      int    `yaml:"port,omitempty"`
+	DeployDir string `yaml:"deploy_dir,omitempty"`
 }
 
 // HostKey returns the canonical form under which recorded hosts are
@@ -108,10 +114,12 @@ func HostKey(host string) string {
 	return host
 }
 
-// Matches reports whether a discovery entry described by ip and port was
-// written for the instance this cleanup belongs to.
-func (c *GrafanaEntryCleanup) Matches(ip string, port int) bool {
-	return HostKey(c.Host) == HostKey(ip) && c.Port == port
+// Matches reports whether a discovery entry with the address and the deploy
+// path given was written for the instance this cleanup belongs to, as TiUP
+// writes such an entry: the address says where it runs, the deploy path which
+// installation.
+func (c *GrafanaEntryCleanup) Matches(ip string, port int, deployDir string) bool {
+	return HostKey(c.Host) == HostKey(ip) && c.Port == port && c.DeployDir == deployDir
 }
 
 // ClearGrafanaEntryCleanups drops the pending entry cleanups from the saved

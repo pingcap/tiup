@@ -91,10 +91,11 @@ function grafana_entry() (
     function grafana_entry_owe_cleanup() {
         # Rebuild what a scale-in leaves behind when its PD update fails: the
         # entry is still in etcd and the metadata still owes its cleanup.
-        # UpdateMeta writes exactly this record. It is the last key under
-        # `topology:`, which yaml.v3 writes with 4-space indentation.
-        printf '    pending_grafana_entry_cleanups:\n        - host: %s\n          port: %s\n' "$1" "$2" \
-            >> "$meta"
+        # UpdateMeta writes exactly this record, for the entry a refresh wrote
+        # for the instance. It is the last key under `topology:`, which yaml.v3
+        # writes with 4-space indentation.
+        printf '    pending_grafana_entry_cleanups:\n        - host: %s\n          port: %s\n          deploy_dir: %s\n' \
+            "$1" "$2" "$3" >> "$meta"
     }
 
     function grafana_entry_assert_settled() {
@@ -154,18 +155,27 @@ function grafana_entry() (
     # entry is still in etcd and the metadata still owes its cleanup. The next
     # refresh must retry the deletion and drop the record.
     grafana_entry_write_key "$key_c"
-    grafana_entry_owe_cleanup n5 3002
+    grafana_entry_owe_cleanup n5 3002 /home/tidb/entry-deploy/grafana-3002
     tiup-cluster --yes start "$name"
     grafana_entry_assert_key ''
     grafana_entry_assert_settled
 
-    # The retry deletes only an entry that still points at the removed
-    # instance. One rewritten meanwhile belongs to whoever rewrote it, and
+    # The retry deletes only TiUP's entry for the removed instance. One
+    # rewritten meanwhile to another address belongs to whoever rewrote it, and
     # settling the cleanup must not cost it.
     grafana_entry_write_key "$key_moved"
-    grafana_entry_owe_cleanup n5 3002
+    grafana_entry_owe_cleanup n5 3002 /home/tidb/entry-deploy/grafana-3002
     tiup-cluster --yes start "$name"
     grafana_entry_assert_key "$key_moved"
+    grafana_entry_assert_settled
+
+    # The entry is known by its address and deploy path. One at the same
+    # address, written for a Grafana deployed elsewhere, is not TiUP's either.
+    local key_c_elsewhere='{"ip":"n5","port":3002,"deploy_path":"/srv/grafana"}'
+    grafana_entry_write_key "$key_c_elsewhere"
+    grafana_entry_owe_cleanup n5 3002 /home/tidb/entry-deploy/grafana-3002
+    tiup-cluster --yes start "$name"
+    grafana_entry_assert_key "$key_c_elsewhere"
     grafana_entry_assert_settled
 
     tiup-cluster --yes destroy "$name"

@@ -101,15 +101,19 @@ func TestUpdateInstancesAndOps(t *testing.T) {
 }
 
 func TestUpdateGrafanaAndOps(t *testing.T) {
-	// The cases walk through the rule documented on updateGrafanaAndOps.
-	// TiUP writes a Grafana discovery entry as the address and deploy path
-	// of a managed instance; only the address matters here.
-	entry := func(ip string, port int) string {
-		data, err := json.Marshal(componentTopology{IP: ip, Port: port, DeployPath: "/deploy/grafana"})
+	// The cases walk through the rule documented on updateGrafanaAndOps. TiUP
+	// writes a Grafana discovery entry as the address and deploy path of a
+	// managed instance, and a record stands for exactly that entry. Every
+	// managed instance here is deployed at /deploy/grafana, as are the entries
+	// unless a case says otherwise.
+	entryAt := func(ip string, port int, deployPath string) string {
+		data, err := json.Marshal(componentTopology{IP: ip, Port: port, DeployPath: deployPath})
 		require.NoError(t, err)
 		return string(data)
 	}
-	owed := []*spec.GrafanaEntryCleanup{{Host: "removed", Port: 3000}}
+	entry := func(ip string, port int) string { return entryAt(ip, port, "/deploy/grafana") }
+	const deployed = "/deploy/grafana"
+	owed := []*spec.GrafanaEntryCleanup{{Host: "removed", Port: 3000, DeployDir: deployed}}
 	for _, test := range []struct {
 		name     string
 		managed  []string                    // hosts of the Grafana instances in the topology
@@ -140,16 +144,20 @@ func TestUpdateGrafanaAndOps(t *testing.T) {
 		{name: "entry of a detached Grafana is left alone", entry: entry("gone", 3000)},
 		{name: "entry of a Grafana outside TiUP is left alone", entry: entry("192.0.2.1", 3000)},
 		{name: "missing entry stays missing"},
-		// A scale-in of the last Grafana removes the instance the entry points
-		// at, so the entry is deleted in the same run ...
-		{name: "entry at the instance removed in this run is deleted",
+		// A scale-in of the last Grafana removes the instance the entry was
+		// written for, so the entry is deleted in the same run ...
+		{name: "entry of the instance removed in this run is deleted",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
 			settle: true, entry: entry("gone", 3000), read: true, delete: true},
-		// ... and only that entry: one pointing elsewhere, say at a Grafana
-		// detached earlier, is not TiUP's to delete.
+		// ... and only that entry. One written for a Grafana elsewhere, say one
+		// detached earlier, is not TiUP's to delete, and neither is one written
+		// for a Grafana at the same address but deployed elsewhere.
 		{name: "entry elsewhere during a removal is left alone",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
 			settle: true, entry: entry("elsewhere", 3000), read: true},
+		{name: "entry at the same address, deployed elsewhere, during a removal is left alone",
+			managed: []string{"gone"}, deleted: []string{"gone:3000"},
+			settle: true, entry: entryAt("gone", 3000, "/srv/grafana"), read: true},
 		{name: "missing entry during a removal stays missing",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"}, settle: true, read: true},
 		// When the PD update of that scale-in fails, the saved metadata no
@@ -159,13 +167,21 @@ func TestUpdateGrafanaAndOps(t *testing.T) {
 			recorded: owed, settle: true, entry: entry("removed", 3000), read: true, delete: true},
 		{name: "recorded cleanup does not reach an entry at another address",
 			recorded: owed, settle: true, entry: entry("moved", 3000), read: true},
+		// The address alone does not make an entry TiUP's. A record can outlive
+		// its deletion, when the metadata could not be rewritten, and whoever
+		// runs a Grafana at the address in the meantime writes an entry of
+		// their own, which a retry must leave alone.
+		{name: "recorded cleanup does not reach an entry at the same address, deployed elsewhere",
+			recorded: owed, settle: true, entry: entryAt("removed", 3000, "/srv/grafana"), read: true},
+		{name: "recorded cleanup does not reach an entry without a deploy path",
+			recorded: owed, settle: true, entry: `{"ip":"removed","port":3000}`, read: true},
 		{name: "recorded cleanup with the entry already gone", recorded: owed, settle: true, read: true},
 		{name: "recorded and removed instances both count",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
 			recorded: owed, settle: true, entry: entry("removed", 3000), read: true, delete: true},
 		// Hosts are compared by address, so IPv6 spellings name one instance.
 		{name: "IPv6 spelling differences name the same instance",
-			recorded: []*spec.GrafanaEntryCleanup{{Host: "2001:db8::1", Port: 3000}}, settle: true,
+			recorded: []*spec.GrafanaEntryCleanup{{Host: "2001:db8::1", Port: 3000, DeployDir: deployed}}, settle: true,
 			entry: entry("2001:db8:0:0:0:0:0:1", 3000), read: true, delete: true},
 		// A value TiUP did not write is not the leftover of an instance it
 		// removed; decoding it must not fail the refresh either.
@@ -174,7 +190,7 @@ func TestUpdateGrafanaAndOps(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			topo := &spec.Specification{}
 			for _, host := range test.managed {
-				topo.Grafanas = append(topo.Grafanas, &spec.GrafanaSpec{Host: host, Port: 3000})
+				topo.Grafanas = append(topo.Grafanas, &spec.GrafanaSpec{Host: host, Port: 3000, DeployDir: deployed})
 			}
 			previous := previousTiDBInstance()
 			read := false
@@ -235,21 +251,26 @@ func TestUpdateGrafanaAndOpsPropagatesReadError(t *testing.T) {
 }
 
 func TestLastGrafanaScaleInDeletesEntryOfEarlierRemoval(t *testing.T) {
-	// Two Grafana instances are managed and the entry points at the first. The
-	// first is scaled in, but the refresh that should move the entry to the
-	// second fails. By the time the second is scaled in, the entry still points
-	// at an instance TiUP removed, and only the record of the first removal can
-	// tell that leftover from an entry an operator maintains.
+	// Two Grafana instances are managed and the entry is the one written for
+	// the first. The first is scaled in, but the refresh that should move the
+	// entry to the second fails. By the time the second is scaled in, the entry
+	// is still the one TiUP wrote for an instance it removed, and only the
+	// record of the first removal can tell it from an entry an operator
+	// maintains.
 	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
 	require.NoError(t, spec.Initialize("cluster"))
 	metadata := &spec.ClusterMeta{User: "tidb", Topology: &spec.Specification{
 		TiDBServers: []*spec.TiDBSpec{{Host: "n1", Port: 4000}},
-		Grafanas:    []*spec.GrafanaSpec{{Host: "first", Port: 3000}, {Host: "second", Port: 3000}},
+		Grafanas: []*spec.GrafanaSpec{
+			{Host: "first", Port: 3000, DeployDir: "/deploy/grafana-first"},
+			{Host: "second", Port: 3000, DeployDir: "/deploy/grafana-second"},
+		},
 	}}
 	require.NoError(t, spec.SaveClusterMeta("test", metadata))
-	value, err := json.Marshal(componentTopology{IP: "first", Port: 3000, DeployPath: "/deploy/grafana-3000"})
+	// The entry as a refresh wrote it for the first instance.
+	written, err := updateTopologyOp((&spec.GrafanaComponent{Topology: metadata.Topology}).Instances()[0])
 	require.NoError(t, err)
-	entry := &topologyEntry{value: value, modRevision: 42}
+	entry := &topologyEntry{value: written.ValueBytes(), modRevision: 42}
 
 	// The refresh of this scale-in fails, so nothing settles its record.
 	require.NoError(t, (&UpdateMeta{
@@ -262,11 +283,24 @@ func TestLastGrafanaScaleInDeletesEntryOfEarlierRemoval(t *testing.T) {
 		cluster: "test", metadata: between, deletedNodeIDs: []string{"second:3000"},
 	}).Execute(context.Background()))
 	// UpdateTopology is given the metadata as it was before UpdateMeta ran.
+	read := func(entry *topologyEntry) func() (*topologyEntry, error) {
+		return func() (*topologyEntry, error) { return entry, nil }
+	}
 	_, _, _, cleanup, err := updateGrafanaAndOps(nil, nil, set.NewStringSet("second:3000"),
 		(&spec.GrafanaComponent{Topology: between.Topology}).Instances(), between.Topology.PendingGrafanaEntryCleanups,
-		func() (*topologyEntry, error) { return entry, nil })
+		read(entry))
 	require.NoError(t, err)
 	require.Same(t, entry, cleanup)
+
+	// An entry written since for a Grafana at the same address, deployed
+	// elsewhere, is not the one the record stands for, and is left alone.
+	other, err := json.Marshal(componentTopology{IP: "first", Port: 3000, DeployPath: "/srv/grafana"})
+	require.NoError(t, err)
+	_, _, _, cleanup, err = updateGrafanaAndOps(nil, nil, set.NewStringSet("second:3000"),
+		(&spec.GrafanaComponent{Topology: between.Topology}).Instances(), between.Topology.PendingGrafanaEntryCleanups,
+		read(&topologyEntry{value: other, modRevision: 43}))
+	require.NoError(t, err)
+	require.Nil(t, cleanup)
 }
 
 func TestUpdateTopologyOp(t *testing.T) {

@@ -28,6 +28,12 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 	// ones recorded before. Settling them is left to the refresh that follows
 	// (see spec.GrafanaEntryCleanup).
 	recorded := []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}}
+	// What is recorded for a managed Grafana: the entry a refresh wrote for it,
+	// address and deploy path. The instances are deployed at a directory of
+	// their own.
+	recordOf := func(host string) *spec.GrafanaEntryCleanup {
+		return &spec.GrafanaEntryCleanup{Host: host, Port: 3000, DeployDir: "/deploy/grafana-" + host}
+	}
 	for _, test := range []struct {
 		name     string
 		managed  []string // hosts of the managed Grafana instances
@@ -38,15 +44,15 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 	}{
 		{name: "removing the last Grafana is recorded",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
-			want: []*spec.GrafanaEntryCleanup{{Host: "gone", Port: 3000}}},
+			want: []*spec.GrafanaEntryCleanup{recordOf("gone")}},
 		{name: "a removal that leaves a Grafana managed is recorded as well",
 			managed: []string{"gone", "kept"}, recorded: recorded, deleted: []string{"gone:3000"}, kept: 1,
-			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, {Host: "gone", Port: 3000}}},
+			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, recordOf("gone")}},
 		{name: "unrelated removals keep the recorded cleanups",
 			recorded: recorded, deleted: []string{"n2:4000"}, want: recorded},
 		{name: "removals join the recorded cleanups",
 			managed: []string{"gone"}, recorded: recorded, deleted: []string{"gone:3000"},
-			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, {Host: "gone", Port: 3000}}},
+			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, recordOf("gone")}},
 		{name: "nothing is owed without a Grafana removal",
 			deleted: []string{"n2:4000"}},
 	} {
@@ -60,7 +66,8 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 				PendingGrafanaEntryCleanups: test.recorded,
 			}
 			for _, host := range test.managed {
-				topology.Grafanas = append(topology.Grafanas, &spec.GrafanaSpec{Host: host, Port: 3000})
+				topology.Grafanas = append(topology.Grafanas,
+					&spec.GrafanaSpec{Host: host, Port: 3000, DeployDir: "/deploy/grafana-" + host})
 			}
 			updateMeta := &UpdateMeta{
 				cluster: "test", metadata: &spec.ClusterMeta{User: "tidb", Topology: topology}, deletedNodeIDs: test.deleted,

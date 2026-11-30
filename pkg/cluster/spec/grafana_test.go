@@ -437,12 +437,16 @@ func TestVictoriaMetricsDefaultDatasource(t *testing.T) {
 }
 
 func TestGrafanaEntryCleanupMatches(t *testing.T) {
-	cleanup := &GrafanaEntryCleanup{Host: "2001:db8::1", Port: 3000}
+	cleanup := &GrafanaEntryCleanup{Host: "2001:db8::1", Port: 3000, DeployDir: "/deploy/grafana-3000"}
 	// Hosts are compared by address: an entry spelled differently from the
 	// metadata still names the same instance.
-	require.True(t, cleanup.Matches("2001:db8:0:0:0:0:0:1", 3000))
-	require.False(t, cleanup.Matches("2001:db8::1", 3001))
-	require.False(t, cleanup.Matches("2001:db8::2", 3000))
+	require.True(t, cleanup.Matches("2001:db8:0:0:0:0:0:1", 3000, "/deploy/grafana-3000"))
+	// The deploy path is what tells TiUP's entry for the removed instance from
+	// one written for a Grafana somebody else runs at the same address.
+	require.False(t, cleanup.Matches("2001:db8::1", 3000, "/srv/grafana"))
+	require.False(t, cleanup.Matches("2001:db8::1", 3000, ""))
+	require.False(t, cleanup.Matches("2001:db8::1", 3001, "/deploy/grafana-3000"))
+	require.False(t, cleanup.Matches("2001:db8::2", 3000, "/deploy/grafana-3000"))
 }
 
 func TestTopologyMergeKeepsGrafanaEntryCleanups(t *testing.T) {
