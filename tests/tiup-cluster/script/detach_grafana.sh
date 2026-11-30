@@ -128,10 +128,11 @@ function detach_grafana() (
     function detach_owe_entry_cleanup() {
         # Rebuild what a scale-in leaves behind when its PD update fails: the
         # entry is still in etcd and the metadata still owes its cleanup.
-        # UpdateMeta writes exactly this record. It is the last key under
+        # UpdateMeta writes exactly this record, the entry it wrote for the
+        # removed instance, address and deploy path. It is the last key under
         # `topology:`, which yaml.v3 writes with 4-space indentation.
-        printf '    pending_grafana_entry_cleanups:\n        - host: %s\n          port: %s\n' "$1" "$2" \
-            >> "$TIUP_COMPONENT_DATA_DIR/clusters/$name/meta.yaml"
+        printf '    pending_grafana_entry_cleanups:\n        - host: %s\n          port: %s\n          deploy_dir: %s\n' \
+            "$1" "$2" "$3" >> "$TIUP_COMPONENT_DATA_DIR/clusters/$name/meta.yaml"
     }
 
     function detach_assert_no_pending_cleanup() {
@@ -278,7 +279,7 @@ function detach_grafana() (
     # entry is still in etcd and the metadata still owes its cleanup. The next
     # refresh must retry the deletion and drop the record.
     detach_write_key "$key_c"
-    detach_owe_entry_cleanup n5 3002
+    detach_owe_entry_cleanup n5 3002 /home/tidb/detach-deploy/grafana-3002
     tiup-cluster --yes start "$name"
     detach_assert_key ''
     detach_assert_no_pending_cleanup
@@ -287,7 +288,7 @@ function detach_grafana() (
     # instance. One rewritten meanwhile belongs to whoever rewrote it, and
     # settling the cleanup must not cost it.
     detach_write_key "$key_moved"
-    detach_owe_entry_cleanup n5 3002
+    detach_owe_entry_cleanup n5 3002 /home/tidb/detach-deploy/grafana-3002
     tiup-cluster --yes start "$name"
     detach_assert_key "$key_moved"
     detach_assert_no_pending_cleanup
