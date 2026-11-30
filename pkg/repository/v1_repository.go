@@ -625,7 +625,11 @@ func (r *V1Repository) fetchManifestWithHash(url string, role v1manifest.ValidMa
 }
 
 func (r *V1Repository) fetchBase(url string, maxSize uint, f func(reader io.Reader) (*v1manifest.Manifest, error)) (*v1manifest.Manifest, error) {
-	reader, err := r.mirror.Fetch(url, int64(maxSize))
+	fetch := r.mirror.Fetch
+	if mirror, ok := r.mirror.(*httpMirror); ok {
+		fetch = mirror.fetchManifest
+	}
+	reader, err := fetch(url, int64(maxSize))
 	if err != nil {
 		return nil, errors.Annotatef(err, "fetch %s from mirror(%s) failed", url, r.mirror.Source())
 	}

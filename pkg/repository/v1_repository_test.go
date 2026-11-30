@@ -14,13 +14,17 @@
 package repository
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -462,6 +466,108 @@ func (m *gatedManifestMirror) Fetch(resource string, maxSize int64) (io.ReadClos
 type observedManifestMutex struct {
 	sync.Mutex
 	contended chan struct{}
+}
+
+func TestEnsureManifestsRetriesAfterHTTPTimeout(t *testing.T) {
+	for _, stage := range []string{"headers", "body"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+
+			local := v1manifest.NewMockManifests()
+			priv := setNewRoot(t, local)
+			index, _ := indexManifest(t)
+			indexJSON := serialize(t, index, priv)
+			snapshot := snapshotManifest()
+			snapshot.Meta[v1manifest.ManifestURLIndex] = v1manifest.FileVersion{
+				Version: index.Version,
+				Length:  uint(len(indexJSON)),
+			}
+			snapshotJSON := serialize(t, snapshot, priv)
+			timestamp := timestampManifest()
+			timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+				Hashes: map[string]string{v1manifest.SHA256: hash(snapshotJSON)},
+				Length: uint(len(snapshotJSON)),
+			}
+			timestampJSON := serialize(t, timestamp, priv)
+			indexURL, _, err := snapshot.VersionedURL(v1manifest.ManifestURLIndex)
+			require.NoError(t, err)
+
+			stalled := make(chan struct{})
+			var indexRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case v1manifest.ManifestURLTimestamp:
+					_, _ = io.WriteString(w, timestampJSON)
+				case v1manifest.ManifestURLSnapshot:
+					_, _ = io.WriteString(w, snapshotJSON)
+				case indexURL:
+					if indexRequests.Add(1) == 1 {
+						if stage == "body" {
+							w.Header().Set("Content-Length", strconv.Itoa(len(indexJSON)))
+							_, _ = io.WriteString(w, indexJSON[:1])
+							w.(http.Flusher).Flush()
+						}
+						close(stalled)
+						select {
+						case <-r.Context().Done():
+						case <-t.Context().Done():
+						}
+						return
+					}
+					_, _ = io.WriteString(w, indexJSON)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+			lock := &observedManifestMutex{contended: make(chan struct{})}
+			repo.manifestMu = lock
+			foreground := repo.WithOptions(Options{}).(*V1Repository)
+			backgroundDone := make(chan error, 1)
+			go func() {
+				_, err := repo.FetchIndexManifest()
+				backgroundDone <- err
+			}()
+
+			deadline := time.NewTimer(12 * time.Second)
+			defer deadline.Stop()
+			select {
+			case <-stalled:
+			case err := <-backgroundDone:
+				t.Fatalf("background refresh returned before reaching the stall: %v", err)
+			case <-deadline.C:
+				t.Fatal("background refresh did not reach the stall")
+			}
+
+			foregroundDone := make(chan error, 1)
+			go func() {
+				_, err := foreground.FetchIndexManifest()
+				foregroundDone <- err
+			}()
+			select {
+			case <-lock.contended:
+			case err := <-foregroundDone:
+				t.Fatalf("foreground refresh did not wait for the shared lock: %v", err)
+			case <-deadline.C:
+				t.Fatal("foreground refresh did not contend for the shared lock")
+			}
+			select {
+			case err := <-backgroundDone:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-deadline.C:
+				t.Fatal("background refresh did not time out")
+			}
+			select {
+			case err := <-foregroundDone:
+				require.NoError(t, err)
+			case <-deadline.C:
+				t.Fatal("foreground refresh did not finish after the timeout")
+			}
+			require.EqualValues(t, 2, indexRequests.Load())
+		})
+	}
 }
 
 func (m *observedManifestMutex) Lock() {
