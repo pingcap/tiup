@@ -332,13 +332,19 @@ func (r *V1Repository) updateLocalRoot() error {
 		return err
 	}
 	startVersion := oldRoot.Version
-	keyStore := *r.local.KeyStore()
+	// ReadManifest advances the root keys as it verifies the chain. Keep this
+	// separate from the live keys until the latest root is committed.
+	keyStore := v1manifest.NewKeyStore()
+	rootRole := oldRoot.Roles[v1manifest.ManifestTypeRoot]
+	if err := keyStore.AddKeys(v1manifest.ManifestTypeRoot, rootRole.Threshold, oldRoot.Expires, rootRole.Keys); err != nil {
+		return err
+	}
 
 	var newManifest *v1manifest.Manifest
 	for {
 		var newRoot v1manifest.Root
 		url := FnameWithVersion(v1manifest.ManifestURLRoot, oldRoot.Version+1)
-		nextManifest, err := r.fetchManifestWithKeyStore(url, &newRoot, maxRootSize, &keyStore)
+		nextManifest, err := r.fetchManifestWithKeyStore(url, &newRoot, maxRootSize, keyStore)
 		if err != nil {
 			// Break if we have read the latest version.
 			if errors.Cause(err) == ErrNotFound {

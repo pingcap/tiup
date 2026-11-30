@@ -287,6 +287,64 @@ func TestUpdateLocalRoot(t *testing.T) {
 	assert.Nil(t, err)
 }
 
+func TestUpdateLocalRootRetriesAfterHTTPTimeout(t *testing.T) {
+	oldRoot, oldKey := rootManifest(t)
+	nextRoot, nextKey := rootManifest(t)
+	finalRoot, finalKey := rootManifest(t)
+	nextRoot.Version = oldRoot.Version + 1
+	finalRoot.Version = nextRoot.Version + 1
+	oldRootJSON := serialize(t, oldRoot, oldKey)
+	nextRootJSON := serialize(t, nextRoot, oldKey, nextKey)
+	finalRootJSON := serialize(t, finalRoot, nextKey, finalKey)
+	oldTimestamp := serialize(t, timestampManifest(), oldKey)
+	finalTimestamp := serialize(t, timestampManifest(), finalKey)
+
+	profileDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(profileDir, "bin"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "bin/root.json"), []byte(oldRootJSON), 0644))
+	profile := localdata.NewProfile(profileDir, &localdata.TiUPConfig{})
+	local, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+
+	var finalRequests atomic.Int32
+	nextURL := FnameWithVersion(v1manifest.ManifestURLRoot, nextRoot.Version)
+	finalURL := FnameWithVersion(v1manifest.ManifestURLRoot, finalRoot.Version)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case nextURL:
+			_, _ = io.WriteString(w, nextRootJSON)
+		case finalURL:
+			if finalRequests.Add(1) == 1 {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = io.WriteString(w, finalRootJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+
+	require.ErrorIs(t, repo.updateLocalRoot(), context.DeadlineExceeded)
+	require.Equal(t, nextRoot.Version, local.ManifestVersion(v1manifest.RootManifestFilename(nextRoot.Version)))
+	_, err = v1manifest.ReadManifest(strings.NewReader(oldTimestamp), &v1manifest.Timestamp{}, local.KeyStore())
+	require.NoError(t, err, "the shared keys must still match the old trusted root")
+	root, err := repo.loadRoot()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot.Version, root.Version)
+
+	require.NoError(t, repo.updateLocalRoot(), "retry with the same repository and store")
+	root, err = repo.loadRoot()
+	require.NoError(t, err)
+	require.Equal(t, finalRoot.Version, root.Version)
+	_, err = v1manifest.ReadManifest(strings.NewReader(finalTimestamp), &v1manifest.Timestamp{}, local.KeyStore())
+	require.NoError(t, err)
+	reopened, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+	require.Equal(t, finalRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
+}
+
 func TestUpdateIndex(t *testing.T) {
 	// Test that updating succeeds with a valid manifest and local manifests.
 	mirror := MockMirror{
@@ -615,7 +673,7 @@ func TestEnsureManifestsConcurrent(t *testing.T) {
 						v1manifest.ManifestURLSnapshot:  snapshotJSON,
 						v1manifest.ManifestURLTimestamp: serialize(t, timestamp, newKey),
 					}},
-					// The next root probe runs after the keys advance and before root.json is published.
+					// The next root probe runs after the staged keys advance and before root.json is published.
 					resource: FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version+1),
 					entered:  make(chan struct{}),
 					release:  make(chan struct{}),
