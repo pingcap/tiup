@@ -445,6 +445,10 @@ func TestVictoriaMetricsDefaultDatasource(t *testing.T) {
 // TestGrafanaProbeProtocol checks that the status and uptime probes follow
 // server.protocol and do not use the cluster TLS config.
 func TestGrafanaProbeProtocol(t *testing.T) {
+	// the probes must reach the local test servers directly
+	t.Setenv("TIUP_INNER_HTTP_PROXY", "")
+	t.Setenv("HTTP_PROXY", "")
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
 			fmt.Fprintf(w, "process_start_time_seconds %d\n", time.Now().Add(-time.Hour).Unix())
