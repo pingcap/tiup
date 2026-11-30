@@ -138,9 +138,9 @@ type topologyEntry struct {
 	modRevision int64
 }
 
-// updateInstancesAndOps receives alertmanager or prometheus instance list, if the list has
-//
-//	no member or all deleted, it will add a `OpDelete` in ops, otherwise it will push all current not deleted instances into instance list.
+// updateInstancesAndOps receives alertmanager or prometheus instance list, if
+// the list has no member or all deleted, it will add a `OpDelete` in ops,
+// otherwise it will push all current not deleted instances into instance list.
 func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.StringSet, instances []spec.Instance, componentName string) ([]clientv3.Op, []spec.Instance) {
 	var currentInstances []spec.Instance
 	for _, instance := range instances {
@@ -161,19 +161,19 @@ func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.S
 // updateGrafanaAndOps maintains the Grafana discovery entry (/topology/grafana
 // in PD, where TiDB Dashboard reads the Grafana address) by one rule:
 //
-//	While TiUP manages a Grafana, the entry follows the managed instances.
-//	Once it manages none, the entry is left alone, unread, unless it is still
-//	the one TiUP wrote for an instance it removed and has not yet cleared the
-//	entry of: that entry is deleted, and the deletion is retried until it
-//	succeeds.
+//   - While TiUP manages a Grafana, the entry follows the managed instances.
+//   - Once it manages none, the entry is left alone, and is not even read.
+//   - The one exception is an entry TiUP wrote for an instance it removed. It
+//     is deleted, and the deletion is retried until it succeeds.
 //
-// The second half comes down to ownership. Once TiUP manages no Grafana, the
-// entry belongs to whoever runs Grafana: the last instance may have been
-// handed over with detach-grafana and moved since, and its operator may have
-// updated the entry. What TiUP wrote for an instance it removed is the one
-// exception, as nothing listens at that address any more. That entry is known
-// by what TiUP wrote, address and deploy path: whoever runs a Grafana at the
-// address later writes an entry of their own, which is not TiUP's to delete.
+// Leaving the entry alone comes down to ownership. Once TiUP manages no
+// Grafana, the entry belongs to whoever runs Grafana: the last instance may
+// have been handed over with detach-grafana and moved since, and its operator
+// may have updated the entry. What TiUP wrote for an instance it removed is
+// the exception, as nothing listens at that address any more. That entry is
+// known by what TiUP wrote, address and deploy path: whoever runs a Grafana
+// at the address later writes an entry of their own, which is not TiUP's to
+// delete.
 //
 // TiUP can tell that exception only by remembering the removal, since the
 // metadata no longer lists the instance afterwards. The removal is therefore
@@ -266,8 +266,8 @@ func readTopologyEntry(ctx context.Context, client *clientv3.Client, component s
 // refresh has committed, as spec.GrafanaEntryCleanup describes. By then the
 // entry a cleanup was waiting for is gone, whether the refresh deleted it or
 // the key was written since the read and the delete was skipped. A record left
-// behind costs the next refresh a read of the entry, and can match only what
-// TiUP wrote itself, never an entry written since.
+// behind costs the next refresh a read of the entry, and matches the entry
+// TiUP wrote, or one written since that repeats it word for word.
 //
 // The record is dropped from the saved metadata, where UpdateMeta has just put
 // it: the in-memory topology still lists the removed instance and predates

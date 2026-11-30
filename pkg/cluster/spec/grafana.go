@@ -66,8 +66,12 @@ type GrafanaSpec struct {
 }
 
 // GrafanaEntryCleanup records the discovery entry TiUP wrote for a managed
-// Grafana it removed, and that no topology refresh has committed since. The
-// rule it serves is documented in task.updateGrafanaAndOps.
+// Grafana it removed, and that no topology refresh has committed since.
+//
+// The discovery entry is /topology/grafana in PD, where TiDB Dashboard reads
+// the address of the Grafana of a cluster. While TiUP manages a Grafana, every
+// topology refresh writes to it the address and deploy path of one managed
+// instance. The rule for the entry is documented in task.updateGrafanaAndOps.
 //
 // The rule needs the record because, once no Grafana is managed, a refresh
 // must leave the entry alone unless it is the leftover of an instance TiUP
@@ -123,10 +127,10 @@ func HostKey(host string) string {
 // An entry that repeats TiUP's in both is that entry as far as TiUP can tell.
 // The installation is removed with the instance, so it takes a Grafana set up
 // at the very same address and path, and an entry written for it by hand with
-// the same content, to be mistaken for the leftover. Telling those apart would
-// take the revision of TiUP's own write, persisted by every refresh that
-// writes the entry and still missing after an upgrade, with a match by content
-// as the fallback; that is not done.
+// the same content, to be mistaken for the leftover. Telling those apart is
+// not worth its cost, and is not done: it would take the revision of TiUP's
+// own write, which every refresh would have to persist and which is missing
+// after an upgrade, with a match by content as the fallback all the same.
 func (c *GrafanaEntryCleanup) Matches(ip string, port int, deployDir string) bool {
 	return HostKey(c.Host) == HostKey(ip) && c.Port == port && c.DeployDir == deployDir
 }
