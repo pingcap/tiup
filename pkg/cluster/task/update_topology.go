@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tiup/pkg/cluster/spec"
+	logprinter "github.com/pingcap/tiup/pkg/logger/printer"
 	"github.com/pingcap/tiup/pkg/proxy"
 	"github.com/pingcap/tiup/pkg/set"
 	"github.com/pingcap/tiup/pkg/utils"
@@ -63,10 +65,13 @@ func (u *UpdateTopology) Execute(ctx context.Context) error {
 	var instances []spec.Instance
 
 	ops, instances = updateInstancesAndOps(ops, instances, deleted, (&spec.MonitorComponent{Topology: topo}).Instances(), "prometheus")
-	// The entry is read from etcd only when a cleanup is owed; the closure
-	// keeps that decision inside updateGrafanaAndOps.
-	ops, instances, err = updateGrafanaAndOps(ops, instances, deleted, (&spec.GrafanaComponent{Topology: topo}).Instances(),
-		topo.PendingGrafanaEntryCleanups, func() ([]byte, error) {
+	// The entry is read from etcd, and the record dropped from the metadata,
+	// only while a cleanup is owed. updateGrafanaAndOps decides both and hands
+	// back the entry to delete, the only one this refresh may delete.
+	var owed bool
+	var cleanup *topologyEntry
+	ops, instances, owed, cleanup, err = updateGrafanaAndOps(ops, instances, deleted, (&spec.GrafanaComponent{Topology: topo}).Instances(),
+		topo.PendingGrafanaEntryCleanups, func() (*topologyEntry, error) {
 			return readTopologyEntry(ctx, client, spec.ComponentGrafana)
 		})
 	if err != nil {
@@ -97,10 +102,26 @@ func (u *UpdateTopology) Execute(ctx context.Context) error {
 		ops = append(ops, *op)
 	}
 
-	if _, err := txn.Then(ops...).Commit(); err != nil {
+	if cleanup != nil {
+		// Delete only the entry that was read. A key written since no longer
+		// holds the leftover the decision matched and is left to whoever wrote
+		// it. The other updates apply on either branch, so a failed comparison
+		// cannot hold them back.
+		key := "/topology/" + spec.ComponentGrafana
+		txn = txn.
+			If(clientv3.Compare(clientv3.ModRevision(key), "=", cleanup.modRevision)).
+			Then(append(slices.Clone(ops), clientv3.OpDelete(key))...).
+			Else(ops...)
+	} else {
+		txn = txn.Then(ops...)
+	}
+	if _, err := txn.Commit(); err != nil {
 		return err
 	}
-	return u.settleGrafanaEntryCleanups()
+	if !owed {
+		return nil
+	}
+	return u.settleGrafanaEntryCleanups(ctx)
 }
 
 // componentTopology represent the topology info for alertmanager, prometheus and grafana.
@@ -110,9 +131,16 @@ type componentTopology struct {
 	DeployPath string `json:"deploy_path"`
 }
 
-// updateInstancesAndOps receives alertmanager or prometheus instance list, if the list has
-//
-//	no member or all deleted, it will add a `OpDelete` in ops, otherwise it will push all current not deleted instances into instance list.
+// topologyEntry is a discovery entry as etcd holds it: its value together with
+// the revision that last wrote the key.
+type topologyEntry struct {
+	value       []byte
+	modRevision int64
+}
+
+// updateInstancesAndOps receives alertmanager or prometheus instance list, if
+// the list has no member or all deleted, it will add a `OpDelete` in ops,
+// otherwise it will push all current not deleted instances into instance list.
 func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.StringSet, instances []spec.Instance, componentName string) ([]clientv3.Op, []spec.Instance) {
 	var currentInstances []spec.Instance
 	for _, instance := range instances {
@@ -133,16 +161,19 @@ func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.S
 // updateGrafanaAndOps maintains the Grafana discovery entry (/topology/grafana
 // in PD, where TiDB Dashboard reads the Grafana address) by one rule:
 //
-//	While TiUP manages a Grafana, the entry follows the managed instances.
-//	Once it manages none, the entry is left alone, unread, unless it still
-//	points at an instance TiUP removed and has not yet cleared the entry of:
-//	that entry is deleted, and the deletion is retried until it succeeds.
+//   - While TiUP manages a Grafana, the entry follows the managed instances.
+//   - Once it manages none, the entry is left alone, and is not even read.
+//   - The one exception is an entry TiUP wrote for an instance it removed. It
+//     is deleted, and the deletion is retried until it succeeds.
 //
-// The second half comes down to ownership. Once TiUP manages no Grafana, the
-// entry belongs to whoever runs Grafana: the last instance may have been
-// handed over with detach-grafana and moved since, and its operator may have
-// updated the entry. What TiUP wrote for an instance it removed is the one
-// exception, as nothing listens at that address any more.
+// Leaving the entry alone comes down to ownership. Once TiUP manages no
+// Grafana, the entry belongs to whoever runs Grafana: the last instance may
+// have been handed over with detach-grafana and moved since, and its operator
+// may have updated the entry. What TiUP wrote for an instance it removed is
+// the exception, as nothing listens at that address any more. That entry is
+// known by what TiUP wrote, address and deploy path: whoever runs a Grafana
+// at the address later writes an entry of their own, which is not TiUP's to
+// delete.
 //
 // TiUP can tell that exception only by remembering the removal, since the
 // metadata no longer lists the instance afterwards. The removal is therefore
@@ -151,7 +182,15 @@ func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.S
 // it (still in instances, listed in deleted) or a record says so, and
 // settleGrafanaEntryCleanups drops the records once the refresh has committed.
 // A missing entry stays missing.
-func updateGrafanaAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.StringSet, instances []spec.Instance, recorded []*spec.GrafanaEntryCleanup, readEntry func() ([]byte, error)) ([]clientv3.Op, []spec.Instance, error) {
+//
+// The entry to delete is returned rather than deleted here: Execute deletes
+// it only while the key still carries the revision that was read, so that an
+// entry rewritten in the meantime is left alone. The function also reports
+// whether a cleanup is owed, for Execute to settle the record once the
+// refresh has committed: the records the topology carried and the Grafana
+// instances this run removes add up to what UpdateMeta has just saved, so the
+// metadata on disk carries a record if, and only if, there is a cleanup.
+func updateGrafanaAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.StringSet, instances []spec.Instance, recorded []*spec.GrafanaEntryCleanup, readEntry func() (*topologyEntry, error)) ([]clientv3.Op, []spec.Instance, bool, *topologyEntry, error) {
 	var currentInstances []spec.Instance
 	cleanups := append([]*spec.GrafanaEntryCleanup{}, recorded...)
 	for _, instance := range instances {
@@ -161,33 +200,39 @@ func updateGrafanaAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.Str
 		}
 		cleanups = append(cleanups, grafanaEntryCleanupFor(instance))
 	}
+	owed := len(cleanups) > 0
 
 	if len(currentInstances) > 0 {
-		return ops, append(ins, currentInstances...), nil
+		return ops, append(ins, currentInstances...), owed, nil, nil
 	}
-	if len(cleanups) == 0 {
-		return ops, ins, nil
+	if !owed {
+		return ops, ins, false, nil, nil
 	}
 
-	value, err := readEntry()
+	entry, err := readEntry()
 	if err != nil {
-		return ops, ins, err
+		return ops, ins, false, nil, err
 	}
-	if grafanaEntryPointsAt(value, cleanups) {
-		ops = append(ops, clientv3.OpDelete("/topology/"+spec.ComponentGrafana))
+	if entry != nil && grafanaEntryPointsAt(entry.value, cleanups) {
+		return ops, ins, true, entry, nil
 	}
-	return ops, ins, nil
+	return ops, ins, true, nil, nil
 }
 
 // grafanaEntryCleanupFor returns the cleanup owed for a Grafana instance TiUP
-// is removing.
+// is removing: the entry a refresh wrote for it, address and deploy path.
 func grafanaEntryCleanupFor(instance spec.Instance) *spec.GrafanaEntryCleanup {
-	return &spec.GrafanaEntryCleanup{Host: instance.GetHost(), Port: instance.GetPort()}
+	return &spec.GrafanaEntryCleanup{
+		Host:      instance.GetHost(),
+		Port:      instance.GetPort(),
+		DeployDir: instance.DeployDir(),
+	}
 }
 
-// grafanaEntryPointsAt reports whether the discovery entry held in value was
-// written for the Grafana instance at one of the addresses in cleanups. A
-// missing value, or one not in the form TiUP writes, is not such a leftover.
+// grafanaEntryPointsAt reports whether the discovery entry held in value is
+// the one a cleanup in cleanups stands for, as TiUP wrote it: address and
+// deploy path. A missing value, or one not in the form TiUP writes, is not
+// such a leftover.
 func grafanaEntryPointsAt(value []byte, cleanups []*spec.GrafanaEntryCleanup) bool {
 	if len(value) == 0 {
 		return false
@@ -197,16 +242,16 @@ func grafanaEntryPointsAt(value []byte, cleanups []*spec.GrafanaEntryCleanup) bo
 		return false
 	}
 	for _, cleanup := range cleanups {
-		if cleanup.Matches(entry.IP, entry.Port) {
+		if cleanup.Matches(entry.IP, entry.Port, entry.DeployPath) {
 			return true
 		}
 	}
 	return false
 }
 
-// readTopologyEntry returns the current value of a monitoring component's
-// discovery entry, or nil when the entry does not exist.
-func readTopologyEntry(ctx context.Context, client *clientv3.Client, component string) ([]byte, error) {
+// readTopologyEntry returns a monitoring component's discovery entry together
+// with the revision that last wrote it, or nil when the entry does not exist.
+func readTopologyEntry(ctx context.Context, client *clientv3.Client, component string) (*topologyEntry, error) {
 	resp, err := client.Get(ctx, "/topology/"+component)
 	if err != nil {
 		return nil, err
@@ -214,25 +259,32 @@ func readTopologyEntry(ctx context.Context, client *clientv3.Client, component s
 	if len(resp.Kvs) == 0 {
 		return nil, nil
 	}
-	return resp.Kvs[0].Value, nil
+	return &topologyEntry{value: resp.Kvs[0].Value, modRevision: resp.Kvs[0].ModRevision}, nil
 }
 
 // settleGrafanaEntryCleanups drops the pending entry cleanups once this
-// refresh has committed, as spec.GrafanaEntryCleanup describes. From then on a
-// record would only let a later refresh delete an entry someone wrote at the
-// removed instance's former address.
+// refresh has committed, as spec.GrafanaEntryCleanup describes. By then the
+// entry a cleanup was waiting for is gone, whether the refresh deleted it or
+// the key was written since the read and the delete was skipped. A record left
+// behind costs the next refresh a read of the entry, and matches the entry
+// TiUP wrote, or one written since that repeats it word for word.
 //
-// The record is read back from disk, not from the in-memory topology: during a
-// scale-in that one still lists the removed instance and predates the record
-// UpdateMeta has just saved.
-func (u *UpdateTopology) settleGrafanaEntryCleanups() error {
+// The record is dropped from the saved metadata, where UpdateMeta has just put
+// it: the in-memory topology still lists the removed instance and predates
+// it. It is cleared there as well, since a reload saves the in-memory topology
+// back once the refresh is done.
+//
+// Dropping the record is bookkeeping after the fact. A metadata that cannot be
+// read or rewritten does not fail the refresh, which has committed already:
+// the record stays then, and the next refresh settles it.
+func (u *UpdateTopology) settleGrafanaEntryCleanups(ctx context.Context) error {
 	u.metadata.Topology.PendingGrafanaEntryCleanups = nil
-	metadata, err := spec.ClusterMetadata(u.cluster)
-	if err != nil || metadata.Topology == nil || len(metadata.Topology.PendingGrafanaEntryCleanups) == 0 {
-		return err
+	if err := spec.ClearGrafanaEntryCleanups(u.cluster); err != nil {
+		if logger, ok := ctx.Value(logprinter.ContextKeyLogger).(*logprinter.Logger); ok {
+			logger.Debugf("The pending Grafana entry cleanups were not dropped, the next topology refresh retries: %v", err)
+		}
 	}
-	metadata.Topology.PendingGrafanaEntryCleanups = nil
-	return spec.SaveClusterMeta(u.cluster, metadata)
+	return nil
 }
 
 // updateTopologyOp receive an alertmanager, prometheus or grafana instance, and return an operation

@@ -24,9 +24,16 @@ import (
 )
 
 func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
-	// UpdateMeta records a cleanup when it saves a topology whose last managed
-	// Grafana was removed, and not otherwise (see spec.GrafanaEntryCleanup).
+	// UpdateMeta records a cleanup for every Grafana it removes, next to the
+	// ones recorded before. Settling them is left to the refresh that follows
+	// (see spec.GrafanaEntryCleanup).
 	recorded := []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}}
+	// What is recorded for a managed Grafana: the entry a refresh wrote for it,
+	// address and deploy path. The instances are deployed at a directory of
+	// their own.
+	recordOf := func(host string) *spec.GrafanaEntryCleanup {
+		return &spec.GrafanaEntryCleanup{Host: host, Port: 3000, DeployDir: "/deploy/grafana-" + host}
+	}
 	for _, test := range []struct {
 		name     string
 		managed  []string // hosts of the managed Grafana instances
@@ -37,14 +44,15 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 	}{
 		{name: "removing the last Grafana is recorded",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
-			want: []*spec.GrafanaEntryCleanup{{Host: "gone", Port: 3000}}},
-		{name: "a surviving Grafana settles the recorded cleanups",
-			managed: []string{"gone", "kept"}, recorded: recorded, deleted: []string{"gone:3000"}, kept: 1},
+			want: []*spec.GrafanaEntryCleanup{recordOf("gone")}},
+		{name: "a removal that leaves a Grafana managed is recorded as well",
+			managed: []string{"gone", "kept"}, recorded: recorded, deleted: []string{"gone:3000"}, kept: 1,
+			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, recordOf("gone")}},
 		{name: "unrelated removals keep the recorded cleanups",
 			recorded: recorded, deleted: []string{"n2:4000"}, want: recorded},
 		{name: "removals join the recorded cleanups",
 			managed: []string{"gone"}, recorded: recorded, deleted: []string{"gone:3000"},
-			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, {Host: "gone", Port: 3000}}},
+			want: []*spec.GrafanaEntryCleanup{{Host: "owed", Port: 3000}, recordOf("gone")}},
 		{name: "nothing is owed without a Grafana removal",
 			deleted: []string{"n2:4000"}},
 	} {
@@ -58,7 +66,8 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 				PendingGrafanaEntryCleanups: test.recorded,
 			}
 			for _, host := range test.managed {
-				topology.Grafanas = append(topology.Grafanas, &spec.GrafanaSpec{Host: host, Port: 3000})
+				topology.Grafanas = append(topology.Grafanas,
+					&spec.GrafanaSpec{Host: host, Port: 3000, DeployDir: "/deploy/grafana-" + host})
 			}
 			updateMeta := &UpdateMeta{
 				cluster: "test", metadata: &spec.ClusterMeta{User: "tidb", Topology: topology}, deletedNodeIDs: test.deleted,
@@ -78,7 +87,7 @@ func TestUpdateMetaRecordsGrafanaEntryCleanup(t *testing.T) {
 }
 
 func TestSettleGrafanaEntryCleanups(t *testing.T) {
-	// UpdateMeta goes through the global profile, so the test needs its own.
+	// The functions go through the global profile, so the test needs its own.
 	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
 	require.NoError(t, spec.Initialize("cluster"))
 	metadata := &spec.ClusterMeta{User: "tidb", Topology: &spec.Specification{
@@ -90,8 +99,8 @@ func TestSettleGrafanaEntryCleanups(t *testing.T) {
 	require.NoError(t, err)
 
 	updateTopology := &UpdateTopology{cluster: "test", metadata: metadata}
-	// Nothing owed: the saved metadata is left as it is.
-	require.NoError(t, updateTopology.settleGrafanaEntryCleanups())
+	// Without a record on disk, the saved metadata is left as it is.
+	require.NoError(t, updateTopology.settleGrafanaEntryCleanups(context.Background()))
 	after, err := os.ReadFile(metaFile)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -105,7 +114,7 @@ func TestSettleGrafanaEntryCleanups(t *testing.T) {
 		PendingGrafanaEntryCleanups: recorded,
 	}}
 	require.NoError(t, spec.SaveClusterMeta("test", saved))
-	require.NoError(t, updateTopology.settleGrafanaEntryCleanups())
+	require.NoError(t, updateTopology.settleGrafanaEntryCleanups(context.Background()))
 
 	settled, err := spec.ClusterMetadata("test")
 	require.NoError(t, err)
@@ -116,17 +125,51 @@ func TestSettleGrafanaEntryCleanups(t *testing.T) {
 	// without the record in memory as well.
 	metadata.Topology.PendingGrafanaEntryCleanups = recorded
 	require.NoError(t, spec.SaveClusterMeta("test", metadata))
-	require.NoError(t, updateTopology.settleGrafanaEntryCleanups())
+	require.NoError(t, updateTopology.settleGrafanaEntryCleanups(context.Background()))
 	require.Nil(t, metadata.Topology.PendingGrafanaEntryCleanups)
 }
 
-func TestSettleGrafanaEntryCleanupsReportsUnreadableMetadata(t *testing.T) {
+func TestSettleGrafanaEntryCleanupsOnTopologyThatFailsValidation(t *testing.T) {
+	// Scale-in, scale-out and prune run on a topology that fails validation,
+	// so that an operator can repair it. The record is dropped on such a
+	// cluster as well: one left behind after its entry is gone would let a
+	// later refresh delete an entry an operator writes at the removed
+	// instance's address.
 	t.Setenv("TIUP_COMPONENT_DATA_DIR", t.TempDir())
 	require.NoError(t, spec.Initialize("cluster"))
-	// No cluster of that name exists: an unreadable metadata must surface
-	// instead of silently leaving a record behind.
-	err := (&UpdateTopology{
+	// TiSpark workers without a master is one of the tolerated errors.
+	withRecord := &spec.ClusterMeta{User: "tidb", Topology: &spec.Specification{
+		TiSparkWorkers:              []*spec.TiSparkWorkerSpec{{Host: "w1", Port: 7078}},
+		PendingGrafanaEntryCleanups: []*spec.GrafanaEntryCleanup{{Host: "removed", Port: 3000}},
+	}}
+	require.NoError(t, spec.SaveClusterMeta("test", withRecord))
+	_, err := spec.ClusterMetadata("test")
+	require.ErrorIs(t, err, spec.ErrNoTiSparkMaster)
+	withoutRecord := *withRecord
+	topology := *withRecord.Topology
+	topology.PendingGrafanaEntryCleanups = nil
+	withoutRecord.Topology = &topology
+	require.NoError(t, spec.SaveClusterMeta("settled", &withoutRecord))
+
+	require.NoError(t, (&UpdateTopology{cluster: "test", metadata: withRecord}).settleGrafanaEntryCleanups(context.Background()))
+
+	cleared, err := os.ReadFile(spec.GetSpecManager().Path("test", "meta.yaml"))
+	require.NoError(t, err)
+	want, err := os.ReadFile(spec.GetSpecManager().Path("settled", "meta.yaml"))
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(cleared), "the topology is left as it was, without the record")
+	// The refresh ends without the record in memory as well.
+	require.Nil(t, withRecord.Topology.PendingGrafanaEntryCleanups)
+
+	// A metadata that cannot be read or edited does not fail the refresh, which
+	// has committed already: the next refresh settles the record.
+	require.NoError(t, (&UpdateTopology{
 		cluster: "missing", metadata: &spec.ClusterMeta{Topology: &spec.Specification{}},
-	}).settleGrafanaEntryCleanups()
-	require.Error(t, err)
+	}).settleGrafanaEntryCleanups(context.Background()))
+	broken := spec.GetSpecManager().Path("broken", "meta.yaml")
+	require.NoError(t, os.MkdirAll(spec.GetSpecManager().Path("broken"), 0755))
+	require.NoError(t, os.WriteFile(broken, []byte("topology: ["), 0644))
+	require.NoError(t, (&UpdateTopology{
+		cluster: "broken", metadata: &spec.ClusterMeta{Topology: &spec.Specification{}},
+	}).settleGrafanaEntryCleanups(context.Background()))
 }

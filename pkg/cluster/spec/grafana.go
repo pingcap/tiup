@@ -24,7 +24,6 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +37,7 @@ import (
 	"github.com/pingcap/tiup/pkg/meta"
 	"github.com/pingcap/tiup/pkg/utils"
 	"gopkg.in/ini.v1"
+	"gopkg.in/yaml.v3"
 )
 
 // GrafanaSpec represents the Grafana topology specification in topology.yaml
@@ -65,10 +65,13 @@ type GrafanaSpec struct {
 	UseVMAsDatasource bool                 `yaml:"use_vm_as_datasource,omitempty" validate:"use_vm_as_datasource:editable"`
 }
 
-// GrafanaEntryCleanup records that TiUP removed the managed Grafana at this
-// address as the last one it managed, and has not yet dealt with the
-// discovery entry it wrote for that instance. The rule it serves is documented
-// in task.updateGrafanaAndOps.
+// GrafanaEntryCleanup records the discovery entry TiUP wrote for a managed
+// Grafana it removed, and that no topology refresh has committed since.
+//
+// The discovery entry is /topology/grafana in PD, where TiDB Dashboard reads
+// the address of the Grafana of a cluster. While TiUP manages a Grafana, every
+// topology refresh writes to it the address and deploy path of one managed
+// instance. The rule for the entry is documented in task.updateGrafanaAndOps.
 //
 // The rule needs the record because, once no Grafana is managed, a refresh
 // must leave the entry alone unless it is the leftover of an instance TiUP
@@ -76,20 +79,31 @@ type GrafanaSpec struct {
 // one from the other. The record is therefore kept for exactly as long as the
 // cleanup is owed:
 //
-//   - task.UpdateMeta adds it when it saves a topology whose last managed
-//     Grafana was removed, before the refresh that clears the entry runs. A
-//     refresh that fails or is interrupted is thereby retried by every later one.
-//   - A refresh drops it once it has committed
-//     (task.UpdateTopology.settleGrafanaEntryCleanups), and so does any change
-//     that leaves a managed Grafana, since that instance takes over the entry
-//     (see PendingGrafanaEntryCleanups).
+//   - task.UpdateMeta adds one for every Grafana it removes, before the
+//     refresh that follows runs. That refresh moves the entry to a Grafana
+//     still managed or deletes it. Should it fail or be interrupted, the
+//     entry may stay at the removed instance, and the record is what lets
+//     every later refresh tell that leftover from an entry an operator
+//     maintains. This holds for a removal that leaves a Grafana managed no
+//     less than for the last one.
+//   - A refresh drops the records once it has committed
+//     (task.UpdateTopology.settleGrafanaEntryCleanups, by
+//     ClearGrafanaEntryCleanups), whether it wrote the entry of a Grafana
+//     still managed or deleted the leftover.
 //
 // Between commands, the metadata carries a record only while a cleanup is
-// still owed. It is a note for TiUP alone, not a managed instance, and carries
-// the address and nothing else.
+// still owed. Should one outlive its entry after all, because the metadata
+// could not be rewritten or a refresh was cut off once it had committed, the
+// next refresh settles it at the cost of one read of the entry: an entry is
+// deleted only if it is the one recorded, address and deploy path, so one
+// written by somebody else in the meantime is left alone, at that address no
+// less than anywhere else, unless it repeats TiUP's entry word for word, as
+// Matches says. The record is a note for TiUP alone, not a managed
+// instance, and carries nothing beyond the entry it stands for.
 type GrafanaEntryCleanup struct {
-	Host string `yaml:"host,omitempty"`
-	Port int    `yaml:"port,omitempty"`
+	Host      string `yaml:"host,omitempty"`
+	Port      int    `yaml:"port,omitempty"`
+	DeployDir string `yaml:"deploy_dir,omitempty"`
 }
 
 // HostKey returns the canonical form under which recorded hosts are
@@ -105,22 +119,75 @@ func HostKey(host string) string {
 	return host
 }
 
-// Matches reports whether a discovery entry described by ip and port was
-// written for the instance this cleanup belongs to.
-func (c *GrafanaEntryCleanup) Matches(ip string, port int) bool {
-	return HostKey(c.Host) == HostKey(ip) && c.Port == port
+// Matches reports whether a discovery entry with the address and the deploy
+// path given was written for the instance this cleanup belongs to, as TiUP
+// writes such an entry: the address says where it runs, the deploy path which
+// installation.
+//
+// An entry that repeats TiUP's in both is that entry as far as TiUP can tell.
+// The installation is removed with the instance, so it takes a Grafana set up
+// at the very same address and path, and an entry written for it by hand with
+// the same content, to be mistaken for the leftover. Telling those apart is
+// not worth its cost, and is not done: it would take the revision of TiUP's
+// own write, which every refresh would have to persist and which is missing
+// after an upgrade, with a match by content as the fallback all the same.
+func (c *GrafanaEntryCleanup) Matches(ip string, port int, deployDir string) bool {
+	return HostKey(c.Host) == HostKey(ip) && c.Port == port && c.DeployDir == deployDir
 }
 
-// PendingGrafanaEntryCleanups returns the entry cleanups a topology owes after
-// a change, given what it owed before (recorded) and the Grafana instances the
-// change removes and keeps. A surviving managed instance takes over the
-// discovery entry and settles them all; without one, the removed instances
-// join the recorded cleanups.
-func PendingGrafanaEntryCleanups(remaining []*GrafanaSpec, recorded, removed []*GrafanaEntryCleanup) []*GrafanaEntryCleanup {
-	if len(remaining) > 0 {
+// ClearGrafanaEntryCleanups drops the pending entry cleanups from the saved
+// topology of a cluster and leaves the rest of its metadata as it is written.
+//
+// The file is edited as YAML rather than through ClusterMetadata, which decodes
+// and validates the topology: scale-in, scale-out, prune and start run on a
+// topology that fails validation, so that an operator can repair it, and the
+// record of a refresh that has committed is to be dropped on such a cluster as
+// well. Nothing is written when the saved topology carries no record.
+func ClearGrafanaEntryCleanups(clusterName string) error {
+	manager := GetSpecManager()
+	metaFile := manager.Path(clusterName, metaFileName)
+	data, err := os.ReadFile(metaFile)
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return errors.AddStack(err)
+	}
+	if !dropGrafanaEntryCleanups(&document) {
 		return nil
 	}
-	return slices.Concat(recorded, removed)
+	if data, err = yaml.Marshal(&document); err != nil {
+		return errors.AddStack(err)
+	}
+	backupDir := manager.Path(clusterName, BackupDirName)
+	if err := utils.MkdirAll(backupDir, 0755); err != nil {
+		return errors.AddStack(err)
+	}
+	return utils.SaveFileWithBackup(metaFile, data, backupDir)
+}
+
+// dropGrafanaEntryCleanups removes the entry cleanups from the topology of a
+// metadata document, and reports whether it held any.
+func dropGrafanaEntryCleanups(document *yaml.Node) bool {
+	if document.Kind != yaml.DocumentNode || len(document.Content) != 1 ||
+		document.Content[0].Kind != yaml.MappingNode {
+		return false
+	}
+	metadata := document.Content[0]
+	for i := 0; i+1 < len(metadata.Content); i += 2 {
+		key, topology := metadata.Content[i], metadata.Content[i+1]
+		if key.Value != "topology" || topology.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(topology.Content); j += 2 {
+			if topology.Content[j].Value == "pending_grafana_entry_cleanups" {
+				topology.Content = append(topology.Content[:j], topology.Content[j+2:]...)
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Role returns the component role of the instance
