@@ -21,8 +21,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -459,7 +459,22 @@ func (m *gatedManifestMirror) Fetch(resource string, maxSize int64) (io.ReadClos
 	return m.Mirror.Fetch(resource, maxSize)
 }
 
+type observedManifestMutex struct {
+	sync.Mutex
+	contended chan struct{}
+}
+
+func (m *observedManifestMutex) Lock() {
+	if m.TryLock() {
+		return
+	}
+	// Only the foreground refresh can contend while the background owns the lock.
+	close(m.contended)
+	m.Mutex.Lock()
+}
+
 func TestEnsureManifestsConcurrent(t *testing.T) {
+	const waitTimeout = 5 * time.Second
 	for _, derived := range []bool{false, true} {
 		for _, failFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("WithOptions=%t/firstError=%t", derived, failFirst), func(t *testing.T) {
@@ -505,44 +520,61 @@ func TestEnsureManifestsConcurrent(t *testing.T) {
 					mirror.err = errors.New("injected index fetch failure")
 				}
 				repo := NewV1Repo(mirror, Options{}, local)
+				lock := &observedManifestMutex{contended: make(chan struct{})}
+				repo.manifestMu = lock
 				foreground := repo
 				if derived {
 					foreground = repo.WithOptions(Options{GOOS: "linux", GOARCH: "amd64"}).(*V1Repository)
 				}
-				backgroundDone := make(chan error, 1)
-				foregroundDone := make(chan error, 1)
-				defer func() {
+				var backgroundErr, foregroundErr error
+				backgroundDone := make(chan struct{})
+				var foregroundDone chan struct{}
+				waitForCompletion := func(name string, done <-chan struct{}) bool {
+					select {
+					case <-done:
+						return true
+					case <-time.After(waitTimeout):
+						t.Errorf("%s refresh did not finish after releasing the mirror gate", name)
+						return false
+					}
+				}
+				t.Cleanup(func() {
 					close(mirror.release)
-					require.ErrorIs(t, <-backgroundDone, mirror.err)
-					require.NoError(t, <-foregroundDone)
+					backgroundFinished := waitForCompletion("background", backgroundDone)
+					foregroundFinished := foregroundDone != nil && waitForCompletion("foreground", foregroundDone)
+					if !backgroundFinished || !foregroundFinished || t.Failed() {
+						return
+					}
+					require.ErrorIs(t, backgroundErr, mirror.err)
+					require.NoError(t, foregroundErr)
 					root, err := repo.loadRoot()
 					require.NoError(t, err)
 					require.Equal(t, newRoot.Version, root.Version)
+				})
+				go func() {
+					backgroundErr = repo.ensureManifests()
+					close(backgroundDone)
 				}()
-				go func() { backgroundDone <- repo.ensureManifests() }()
-				<-mirror.entered
-				go func() { foregroundDone <- foreground.ensureManifests() }()
+				select {
+				case <-mirror.entered:
+				case <-backgroundDone:
+					t.Fatalf("background refresh returned before reaching the mirror gate: %v", backgroundErr)
+				case <-time.After(waitTimeout):
+					t.Fatalf("background refresh did not reach the mirror gate for %s", mirror.resource)
+				}
 
-				// Wait for the foreground caller to actually contend for the mutex, rather
-				// than assuming it has been scheduled after an arbitrary sleep.
-				require.Eventually(t, func() bool {
-					select {
-					case err := <-foregroundDone:
-						foregroundDone <- err
-						t.Errorf("foreground refresh returned before the background refresh was released: %v", err)
-						return true
-					default:
-					}
-					stacks := make([]byte, 64<<10)
-					n := runtime.Stack(stacks, true)
-					for _, stack := range strings.Split(string(stacks[:n]), "\n\n") {
-						if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-							strings.Contains(stack, "(*V1Repository).ensureManifests") {
-							return true
-						}
-					}
-					return false
-				}, 5*time.Second, time.Millisecond)
+				foregroundDone = make(chan struct{})
+				go func() {
+					foregroundErr = foreground.ensureManifests()
+					close(foregroundDone)
+				}()
+				select {
+				case <-lock.contended:
+				case <-foregroundDone:
+					t.Fatalf("foreground refresh returned without contending for the shared lock: %v", foregroundErr)
+				case <-time.After(waitTimeout):
+					t.Fatal("foreground refresh did not contend for the shared lock")
+				}
 			})
 		}
 	}

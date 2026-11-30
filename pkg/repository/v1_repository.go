@@ -52,7 +52,7 @@ type V1Repository struct {
 	mirror     Mirror
 	local      v1manifest.LocalManifests
 	timestamp  *v1manifest.Manifest
-	manifestMu *sync.Mutex
+	manifestMu sync.Locker
 }
 
 // ComponentSpec describes a component a user would like to have or use.
