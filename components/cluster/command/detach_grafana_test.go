@@ -87,6 +87,18 @@ func TestDetachGrafanaCLI(t *testing.T) {
 			hidden:     "s3cret",
 		},
 		{
+			// A setting other than paths.* and database.path is refused where
+			// it overlaps a managed directory, and named without its value:
+			// it may hold a password.
+			name:             "overlapping value of another setting is refused without its value",
+			args:             []string{"detach-grafana", "test", "-N", "192.0.2.1:3000", "-y"},
+			firstGrafanaHost: "192.0.2.1",
+			grafanaConfig:    "      config:\n        security.admin_password: /srv/tiup-detach-test/pd-2379/s3cret\n",
+			wantError:        true,
+			errorText:        `security.admin_password (value not shown, as it may hold credentials) overlaps cluster "test" node 192.0.2.1:2379`,
+			hidden:           "s3cret",
+		},
+		{
 			name:      "missing node flag",
 			args:      []string{"detach-grafana", "test", "-y"},
 			wantError: true, errorText: "required flag(s)",
@@ -174,9 +186,9 @@ topology:
 				if test.wantOutput != "" {
 					require.Contains(t, string(output), test.wantOutput)
 				}
-				if test.hidden != "" {
-					require.NotContains(t, string(output), test.hidden)
-				}
+			}
+			if test.hidden != "" {
+				require.NotContains(t, string(output), test.hidden)
 			}
 			require.NotContains(t, string(output), "Input SSH password:")
 			require.NotContains(t, string(output), "Input its passphrase:")

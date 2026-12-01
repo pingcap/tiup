@@ -176,15 +176,14 @@ func postDetachMeta(metadata *spec.ClusterMeta, detachIDs []string) *spec.Cluste
 // grafanaDetachUnresolvedWarning lists the Grafana settings whose location the
 // directory check could not tell, and what is at stake. It is shown before the
 // confirmation, for the operator to judge: none of them stops the detach. A
-// value that may hold credentials is named, not shown.
+// setting whose value is not shown is named without it.
 func grafanaDetachUnresolvedWarning(unresolved []grafanaDetachUnresolved) string {
-	const hidden = "(value not shown, as it may hold credentials)"
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "TiUP cannot tell where %d Grafana setting(s) keep files, and has not checked them:\n", len(unresolved))
 	for _, unplaced := range unresolved {
-		value := fmt.Sprintf("%q", unplaced.value)
-		if unplaced.value == "" {
-			value = hidden
+		value := grafanaDetachHiddenValue
+		if grafanaDetachValueShown(unplaced.setting) {
+			value = fmt.Sprintf("%q", unplaced.value)
 		}
 		fmt.Fprintf(&msg, "  cluster %q node %s: %s = %s (%s)\n", unplaced.cluster, unplaced.node, unplaced.setting, value, unplaced.reason)
 	}

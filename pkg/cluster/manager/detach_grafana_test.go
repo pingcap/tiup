@@ -162,7 +162,7 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		other  bool
 		want   string // expected in the error that stops the detach
 		warn   string // expected in the warning about settings the check could not place
-		secret string // set in the topology, and expected in neither
+		secret string // set in the topology, and expected in neither the output nor the error
 	}{
 		{name: "default shared host and sibling directories"},
 		{name: "Grafana nested in PD", modify: func(m *spec.ClusterMeta) {
@@ -177,6 +177,16 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		{name: "multi data directories", modify: func(m *spec.ClusterMeta) {
 			m.Topology.TiKVServers[0].DataDir = "/var/lib/tikv,/home/tidb/deploy/grafana-3000/kv-data"
 		}, want: "overlaps"},
+		{name: "listed log directory", modify: func(m *spec.ClusterMeta) {
+			// clean takes the log directory as a list: its second entry lies
+			// inside the Grafana to be detached.
+			m.Topology.TiDBServers[0].LogDir = "/home/tidb/log/tidb-4000,/home/tidb/deploy/grafana-3000/tidb-log"
+		}, want: `overlaps cluster "test" node n1:4000 log "/home/tidb/deploy/grafana-3000/tidb-log"`},
+		{name: "listed log directory that is relative is refused", modify: func(m *spec.ClusterMeta) {
+			// Each listed directory must be an absolute literal, as any path
+			// TiUP records must.
+			m.Topology.TiDBServers[0].LogDir = "/home/tidb/log/tidb-4000,../tidb-log"
+		}, want: "absolute literal path"},
 		{name: "monitored directory", modify: func(m *spec.ClusterMeta) {
 			m.Topology.MonitoredOptions.DeployDir = "/home/tidb/deploy/grafana-3000/monitor"
 		}, want: "monitored deploy"},
@@ -362,10 +372,19 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		{name: "quoted setting is protected", modify: func(m *spec.ClusterMeta) {
 			m.Topology.ServerConfigs.Grafana = map[string]string{"security.cert_file": `"/home/tidb/data/pd-2379/server.crt"`}
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
-		}, want: `security.cert_file "/home/tidb/data/pd-2379/server.crt" overlaps`},
+		}, want: "security.cert_file (value not shown, as it may hold credentials) overlaps"},
 		{name: "setting in single quotes is protected", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["log.file.file"] = "'/home/tidb/deploy/pd-2379/grafana.log'"
 		}, want: "log.file.file"},
+		{name: "password-shaped value in another setting is refused without its value", modify: func(m *spec.ClusterMeta) {
+			// Followed as a path, since any absolute value of another setting
+			// is; printed it is not.
+			m.Topology.Grafanas[0].Config["security.admin_password"] = "/home/tidb/deploy/pd-2379/s3cret"
+		}, want: `security.admin_password (value not shown, as it may hold credentials) overlaps cluster "test" node n1:2379 deploy "/home/tidb/deploy/pd-2379"`, secret: "s3cret"},
+		{name: "password-shaped value of another managed Grafana is refused without its value", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[1].ManageHost = "n1"
+			m.Topology.Grafanas[1].Config = map[string]string{"auth.generic_oauth.client_secret": "/home/tidb/deploy/grafana-3000/s3cret"}
+		}, want: `deploy "/home/tidb/deploy/grafana-3000" overlaps cluster "test" node n2:3001 auth.generic_oauth.client_secret (value not shown, as it may hold credentials)`, secret: "s3cret"},
 		{name: "global setting is protected", modify: func(m *spec.ClusterMeta) {
 			m.Topology.ServerConfigs.Grafana = map[string]string{"security.cert_file": "/home/tidb/data/pd-2379/server.crt"}
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
@@ -438,6 +457,9 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 				nodes = []string{"n1:3000"}
 			}
 			err = m.DetachGrafana("test", nodes, true)
+			if tc.secret != "" && err != nil {
+				require.NotContains(t, err.Error(), tc.secret)
+			}
 			if tc.secret != "" {
 				require.NotContains(t, output.String(), tc.secret)
 			}

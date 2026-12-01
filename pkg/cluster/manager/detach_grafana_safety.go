@@ -16,6 +16,7 @@ package manager
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -36,19 +37,44 @@ type grafanaDetachDir struct {
 	node    string
 	kind    string
 	path    string
+	hidden  bool // the value is not printed, see grafanaDetachValueShown
+}
+
+// grafanaDetachHiddenValue replaces, in what the check prints, the value of a
+// setting that may hold something other than a location.
+const grafanaDetachHiddenValue = "(value not shown, as it may hold credentials)"
+
+// describe names the location for a message.
+func (d grafanaDetachDir) describe() string {
+	if d.hidden {
+		return d.kind + " " + grafanaDetachHiddenValue
+	}
+	return fmt.Sprintf("%s %q", d.kind, d.path)
 }
 
 // grafanaDetachUnresolved is a Grafana setting whose location the directory
 // check could not tell. It is reported to the operator, who judges it. value
-// is what was recorded, left empty for a setting whose value may hold
-// credentials, since the warning shows it: database.url and
-// database.connection_string.
+// is what was recorded, and is left empty for a setting whose value is not
+// shown (grafanaDetachValueShown).
 type grafanaDetachUnresolved struct {
 	cluster string
 	node    string
 	setting string
 	value   string
 	reason  string
+}
+
+// grafanaDetachValueShown reports whether the value of a Grafana setting is
+// printed by the check, in its warning and in an overlap error alike. That is
+// so for paths.* and database.path only: the value of any other setting may be
+// something else, a password say, which is not TiUP's to print. Such a setting
+// is named without its value.
+func grafanaDetachValueShown(key string) bool {
+	switch key {
+	case "paths.data", "paths.logs", "paths.plugins", "paths.provisioning", "database.path":
+		return true
+	}
+	return false
 }
 
 // grafanaDetachHostKey returns the key under which the same-host directory
@@ -167,7 +193,7 @@ func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postD
 			for _, dir := range dirs {
 				for _, target := range protected[host] {
 					if grafanaDetachPathsOverlap(target.path, dir.path) {
-						return nil, errors.Errorf("cannot detach Grafana %s: %s %q overlaps cluster %q node %s %s %q on host %s", target.node, target.kind, target.path, dir.cluster, dir.node, dir.kind, dir.path, host)
+						return nil, errors.Errorf("cannot detach Grafana %s: %s overlaps cluster %q node %s %s on host %s", target.node, target.describe(), dir.cluster, dir.node, dir.describe(), host)
 					}
 				}
 			}
@@ -202,20 +228,33 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 			return nil, nil, err
 		}
 	}
-	for raw := range strings.SplitSeq(instance.DataDir(), ",") {
-		if raw == "" {
-			continue
-		}
-		if err := grafanaDetachValidateRecordedPath(cluster, id, "data", raw); err != nil {
-			return nil, nil, err
+	for _, list := range []struct{ kind, raw string }{
+		{"data", instance.DataDir()},
+		{"log", instance.LogDir()},
+	} {
+		for raw := range strings.SplitSeq(list.raw, ",") {
+			if raw == "" {
+				continue
+			}
+			if err := grafanaDetachValidateRecordedPath(cluster, id, list.kind, raw); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	dirs := []grafanaDetachDir{
-		{cluster, id, "deploy", spec.Abs(metadata.User, instance.DeployDir())},
-		{cluster, id, "log", spec.Abs(metadata.User, instance.LogDir())},
+		{cluster: cluster, node: id, kind: "deploy", path: spec.Abs(metadata.User, instance.DeployDir())},
+		{cluster: cluster, node: id, kind: "log", path: spec.Abs(metadata.User, instance.LogDir())},
 	}
 	for _, dir := range spec.MultiDirAbs(metadata.User, instance.DataDir()) {
-		dirs = append(dirs, grafanaDetachDir{cluster, id, "data", dir})
+		dirs = append(dirs, grafanaDetachDir{cluster: cluster, node: id, kind: "data", path: dir})
+	}
+	// A data directory is a list. A log directory is one path, the entry
+	// above, which deploy creates and destroy and scale-in remove, and which
+	// clean splits at commas: the listed directories are compared as well.
+	if strings.Contains(instance.LogDir(), ",") {
+		for _, dir := range spec.MultiDirAbs(metadata.User, instance.LogDir()) {
+			dirs = append(dirs, grafanaDetachDir{cluster: cluster, node: id, kind: "log", path: dir})
+		}
 	}
 	var unresolved []grafanaDetachUnresolved
 	switch instance.ComponentName() {
@@ -240,7 +279,7 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 			if err := grafanaDetachValidateRecordedPath(cluster, id, spec.TiFlashRemoteCacheDir, dir); err != nil {
 				return nil, nil, err
 			}
-			dirs = append(dirs, grafanaDetachDir{cluster, id, spec.TiFlashRemoteCacheDir, dir})
+			dirs = append(dirs, grafanaDetachDir{cluster: cluster, node: id, kind: spec.TiFlashRemoteCacheDir, path: dir})
 		}
 	}
 	for i := range dirs {
@@ -271,7 +310,8 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 //     location, which costs nothing and covers a log file or a certificate
 //     without listing settings. The rest of such a setting is left out on
 //     purpose and not reported: most of them hold no location at all, a
-//     password say, and their values are not TiUP's to print.
+//     password say. A setting of that kind is never printed with its value,
+//     not in the warning and not in an overlap error (grafanaDetachValueShown).
 //
 // A relative database.path that stays inside gets no entry of its own: TiUP
 // starts Grafana in its deploy directory, with its home path below it
@@ -285,13 +325,14 @@ func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]gr
 	var dirs []grafanaDetachDir
 	var unresolved []grafanaDetachUnresolved
 	cannotPlace := func(key, reason string) {
-		// The value of a database URL or connection string may hold
-		// credentials, and is not shown.
-		value := config[key]
-		if key == "database.url" || key == "database.connection_string" {
-			value = ""
+		value := ""
+		if grafanaDetachValueShown(key) {
+			value = config[key]
 		}
 		unresolved = append(unresolved, grafanaDetachUnresolved{cluster, id, key, value, reason})
+	}
+	setting := func(key, path string) grafanaDetachDir {
+		return grafanaDetachDir{cluster: cluster, node: id, kind: key, path: path, hidden: !grafanaDetachValueShown(key)}
 	}
 	for _, key := range slices.Sorted(maps.Keys(config)) {
 		read, ok := grafanaSettingAsRead(config[key])
@@ -305,7 +346,7 @@ func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]gr
 			case read == "":
 				// Grafana's default lies below the deploy directory.
 			case grafanaDetachPlainPath(read) && filepath.IsAbs(read):
-				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
+				dirs = append(dirs, setting(key, read))
 			default:
 				cannotPlace(key, "it is not a plain absolute path")
 			}
@@ -323,7 +364,7 @@ func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]gr
 				// mysql://, postgres:// and friends address an external
 				// database server: there is no local file to protect.
 			case plain && absolute:
-				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
+				dirs = append(dirs, setting(key, read))
 			case key == "database.path" && plain && filepath.IsLocal(read):
 				// Grafana resolves it below paths.data, which is protected
 				// above or left at its default below the deploy directory.
@@ -338,7 +379,7 @@ func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]gr
 		// ends in a backslash is continued with the next line of grafana.ini,
 		// which the round trip above does not have, and is not followed.
 		if ok && filepath.IsAbs(read) && filepath.Clean(read) != "/" && !strings.HasSuffix(config[key], `\`) {
-			dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
+			dirs = append(dirs, setting(key, read))
 		}
 	}
 	return dirs, unresolved
@@ -406,9 +447,9 @@ func grafanaDetachMonitoredDirs(cluster string, metadata *spec.ClusterMeta) ([]g
 		}
 	}
 	dirs := []grafanaDetachDir{
-		{cluster, "monitor", "monitored deploy", options.DeployDir},
-		{cluster, "monitor", "monitored data", options.DataDir},
-		{cluster, "monitor", "monitored log", options.LogDir},
+		{cluster: cluster, node: "monitor", kind: "monitored deploy", path: options.DeployDir},
+		{cluster: cluster, node: "monitor", kind: "monitored data", path: options.DataDir},
+		{cluster: cluster, node: "monitor", kind: "monitored log", path: options.LogDir},
 	}
 	kept := make([]grafanaDetachDir, 0, len(dirs))
 	for _, dir := range dirs {
