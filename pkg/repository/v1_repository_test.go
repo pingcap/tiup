@@ -349,7 +349,6 @@ func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
 	oldRoot, oldKey := rootManifest(t)
 	newRoot, newKey := rootManifest(t)
 	newRoot.Version = oldRoot.Version + 1
-	newRoot.Roles[v1manifest.ManifestTypeTimestamp] = oldRoot.Roles[v1manifest.ManifestTypeTimestamp]
 	rootJSON := serialize(t, newRoot, oldKey, newKey)
 	rootURL := FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version)
 	profileDir := t.TempDir()
@@ -373,14 +372,31 @@ func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
 		Length: uint(len(snapshotJSON)),
 	}
 	timestampJSON := serialize(t, timestamp, oldKey)
+	snapshot.Version++
+	rotatedSnapshotJSON := serialize(t, snapshot, newKey)
+	timestamp.Version++
+	timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+		Hashes: map[string]string{v1manifest.SHA256: hash(rotatedSnapshotJSON)},
+		Length: uint(len(rotatedSnapshotJSON)),
+	}
+	rotatedTimestampJSON := serialize(t, timestamp, newKey)
 
 	var rootRequests, snapshotRequests atomic.Int32
+	var rotated atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case v1manifest.ManifestURLTimestamp:
+			if rotated.Load() {
+				_, _ = io.WriteString(w, rotatedTimestampJSON)
+				return
+			}
 			_, _ = io.WriteString(w, timestampJSON)
 		case v1manifest.ManifestURLSnapshot:
 			snapshotRequests.Add(1)
+			if rotated.Load() {
+				_, _ = io.WriteString(w, rotatedSnapshotJSON)
+				return
+			}
 			_, _ = io.WriteString(w, snapshotJSON)
 		case indexURL:
 			_, _ = io.WriteString(w, indexJSON)
@@ -389,6 +405,7 @@ func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
 				<-r.Context().Done()
 				return
 			}
+			rotated.Store(true)
 			_, _ = io.WriteString(w, rootJSON)
 		default:
 			http.NotFound(w, r)
@@ -400,18 +417,22 @@ func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
 	_, err = repo.FetchRootManifest()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, oldRoot.Version, local.ManifestVersion(v1manifest.ManifestFilenameRoot))
-	require.Equal(t, snapshot.Version, local.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
+	require.Equal(t, snapshot.Version-1, local.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
 	require.Zero(t, local.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
 
 	root, err := repo.FetchRootManifest()
 	require.NoError(t, err)
 	require.Equal(t, newRoot.Version, root.Version, "refresh must not skip rotation when the snapshot hash matches")
 	require.EqualValues(t, 2, rootRequests.Load())
-	require.EqualValues(t, 1, snapshotRequests.Load())
+	require.EqualValues(t, 2, snapshotRequests.Load(), "reuse the first snapshot and fetch the replacement after rotation")
 	reopened, err := v1manifest.NewManifests(profile)
 	require.NoError(t, err)
 	require.Equal(t, newRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
 	require.Equal(t, timestamp.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
+	require.Equal(t, snapshot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
+	_, exists, err := reopened.LoadManifest(&v1manifest.Timestamp{})
+	require.NoError(t, err)
+	require.True(t, exists, "persisted timestamp must verify with the rotated keys")
 }
 
 func TestUpdateIndex(t *testing.T) {

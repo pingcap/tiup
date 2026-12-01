@@ -243,58 +243,59 @@ func (r *V1Repository) updateLocalSnapshot() (*v1manifest.Snapshot, error) {
 		logprinter.Verbose("Update local snapshot finished in %s", time.Since(start))
 	}(time.Now())
 
-	timestampChanged, tsManifest, err := r.fetchTimestamp()
-	if v1manifest.IsSignatureError(errors.Cause(err)) || v1manifest.IsExpirationError(errors.Cause(err)) {
-		// The signature is wrong, update our signatures from the root manifest and try again.
-		err = r.updateLocalRoot()
-		if err != nil {
+	for {
+		timestampChanged, tsManifest, err := r.fetchTimestamp()
+		if v1manifest.IsSignatureError(errors.Cause(err)) || v1manifest.IsExpirationError(errors.Cause(err)) {
+			// The signature is wrong, update our signatures from the root manifest and try again.
+			err = r.updateLocalRoot()
+			if err != nil {
+				return nil, err
+			}
+			timestampChanged, tsManifest, err = r.fetchTimestamp()
+			if err != nil {
+				return nil, err
+			}
+		} else if err != nil {
 			return nil, err
 		}
-		timestampChanged, tsManifest, err = r.fetchTimestamp()
-		if err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
 
-	hash := tsManifest.Signed.(*v1manifest.Timestamp).SnapshotHash()
-	snapshot, err := r.loadSnapshot(&hash)
-	if err != nil {
-		return nil, err
-	}
-
-	// A prior refresh may have saved this snapshot before root rotation failed.
-	root, err := r.loadRoot()
-	if err != nil {
-		return nil, err
-	}
-	if requiredVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version; requiredVersion > root.Version {
-		if err := r.updateLocalRoot(); err != nil {
-			return nil, err
-		}
-		root, err = r.loadRoot()
+		hash := tsManifest.Signed.(*v1manifest.Timestamp).SnapshotHash()
+		snapshot, err := r.loadSnapshot(&hash)
 		if err != nil {
 			return nil, err
 		}
-		if root.Version < requiredVersion {
-			return nil, errors.Errorf("snapshot requires root version %d, but mirror provided up to version %d", requiredVersion, root.Version)
-		}
-		// Revalidate the snapshot with the newly trusted keys.
-		snapshot, err = r.loadSnapshot(&hash)
+
+		// A prior refresh may have saved this snapshot before root rotation failed.
+		root, err := r.loadRoot()
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	if timestampChanged {
-		err = r.local.SaveManifest(tsManifest, v1manifest.ManifestFilenameTimestamp)
-		if err != nil {
-			return nil, err
+		if requiredVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version; requiredVersion > root.Version {
+			if err := r.updateLocalRoot(); err != nil {
+				return nil, err
+			}
+			root, err = r.loadRoot()
+			if err != nil {
+				return nil, err
+			}
+			if root.Version < requiredVersion {
+				return nil, errors.Errorf("snapshot requires root version %d, but mirror provided up to version %d", requiredVersion, root.Version)
+			}
+			// The new root may change the timestamp keys. Fetch a fresh timestamp
+			// under the new trust state before selecting its snapshot.
+			r.PurgeTimestamp()
+			continue
 		}
-	}
 
-	return snapshot, nil
+		if timestampChanged {
+			err = r.local.SaveManifest(tsManifest, v1manifest.ManifestFilenameTimestamp)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return snapshot, nil
+	}
 }
 
 // loadSnapshot returns a verified snapshot, fetching and saving it if the
