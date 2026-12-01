@@ -146,11 +146,20 @@ function detach_grafana() (
 
     function detach_assert_no_pending_cleanup() {
         # A refresh that succeeded has settled the cleanup. `! grep` would not
-        # fail the script under set -e, so assert explicitly.
-        if grep -q 'pending_grafana_entry_cleanups' "$TIUP_COMPONENT_DATA_DIR/clusters/$name/meta.yaml"; then
-            echo "metadata still records a pending Grafana entry cleanup"
-            return 1
-        fi
+        # fail the script under set -e, so assert explicitly. Only a grep that
+        # read the metadata and found no record says "none": one that could not
+        # read it fails the assertion.
+        local meta="$TIUP_COMPONENT_DATA_DIR/clusters/$name/meta.yaml" status=0
+        grep -q 'pending_grafana_entry_cleanups' "$meta" || status=$?
+        case "$status" in
+            0)
+                echo "metadata still records a pending Grafana entry cleanup"
+                return 1
+                ;;
+            1) return 0 ;;
+        esac
+        echo "cannot look for a pending Grafana entry cleanup in $meta (grep exit "$status")"
+        return "$status"
     }
 
     function detach_snapshot() {

@@ -80,7 +80,9 @@ tidb_servers:
     log_dir: /tidb-log/tidb-4000,/ssd/tidb-log
 tikv_servers:
   - host: n1
-    data_dir: /tidb-data/tikv-20160,/ssd/tikv
+    # The second one has ".service" in its name: it is a directory to check,
+    # not a unit file.
+    data_dir: /tidb-data/tikv-20160,/ssd/tikv.service-data
 tiflash_servers:
   - host: n1
     data_dir: /tidb-data/tiflash-9000
@@ -138,9 +140,10 @@ func whatTiUPDeletes(t *testing.T, metadata *spec.ClusterMeta) map[string][]stri
 
 // removedPaths lists the paths whose contents the recorded commands remove: a
 // pattern stands for what lies below its directory, any other argument for
-// itself. The unit files are left out: TiUP names one after the service it
-// starts, and removes it only together with the instance that runs that
-// service.
+// itself. The unit files are left out, told by the directory they are written
+// to: TiUP names one after the service it starts, and removes it only together
+// with the instance that runs that service. A directory that merely has
+// ".service" in its name stays in the list.
 func removedPaths(commands []string) []string {
 	paths := set.NewStringSet()
 	for _, cmd := range commands {
@@ -150,7 +153,7 @@ func removedPaths(commands []string) []string {
 			continue
 		}
 		for _, path := range strings.Fields(strings.TrimRight(rm, ";'")) {
-			if strings.Contains(path, ".service") {
+			if strings.HasPrefix(path, "/etc/systemd/system/") || strings.HasPrefix(path, "~/.config/systemd/user/") {
 				continue
 			}
 			if i := strings.IndexAny(path, "*?["); i >= 0 {
@@ -180,7 +183,7 @@ func TestDetachCheckCoversWhatTiUPDeletes(t *testing.T) {
 			// directories, or what follows would prove little.
 			require.Subset(t, deleted["n1"], []string{
 				"/tidb-deploy/pd-2379",
-				"/ssd/tikv",
+				"/ssd/tikv.service-data",
 				"/tidb-flash-cache",
 				"/tidb-deploy/monitor-9100",
 				"/tidb-data/monitor-9100",
