@@ -360,12 +360,7 @@ func (i *GrafanaInstance) InitConfig(
 		return err
 	}
 
-	userConfig := i.topo.GetGrafanaConfig()
-	if userConfig == nil {
-		userConfig = make(map[string]string)
-	}
-	maps.Copy(userConfig, spec.Config)
-	err := mergeAdditionalGrafanaConf(fp, userConfig)
+	err := mergeAdditionalGrafanaConf(fp, GrafanaConfig(i.topo, spec))
 	if err != nil {
 		return err
 	}
@@ -589,6 +584,20 @@ func (i *GrafanaInstance) ScaleConfig(
 	defer func() { i.topo = s }()
 	i.topo = topo.Merge(i.topo)
 	return i.InitConfig(ctx, e, clusterName, clusterVersion, deployUser, paths)
+}
+
+// GrafanaConfig returns the settings a Grafana instance runs with: the global
+// Grafana settings of its topology, overridden by the instance's own. The map
+// is a new one: the overrides of an instance must not go into the global
+// settings, from where every Grafana the same command handles afterwards would
+// take them for its own.
+func GrafanaConfig(topo Topology, grafana *GrafanaSpec) map[string]string {
+	config := maps.Clone(topo.GetGrafanaConfig())
+	if config == nil {
+		config = make(map[string]string)
+	}
+	maps.Copy(config, grafana.Config)
+	return config
 }
 
 func mergeAdditionalGrafanaConf(source string, addition map[string]string) error {
