@@ -1,8 +1,9 @@
 # Releasing TiUP
 
 The `release-tiup` workflow (`.github/workflows/release-tiup.yaml`) builds the TiUP
-driver and components, publishes seven components to a TiUP mirror, and uploads
-the all-in-one tarball to the GitHub release.
+driver and components, publishes six components to a TiUP mirror
+(`playground-ng` only when the build produced that binary), and uploads the
+all-in-one tarball to the GitHub release when the run is a `release` event.
 
 ## Mirror environments
 
@@ -59,14 +60,18 @@ different owner key, update `TIUP_SERVER` and `TIUP_COMP_KEY` together.
    uploads `bin/tiup` as the driver used for publishing.
 3. `release` (self-hosted, 4-way matrix) runs only the mirror interaction:
    downloads the build output and the driver, fetches `root.json` from the
-   selected mirror, packages the components, publishes them, and uploads the
-   all-in-one tarball to the GitHub release.
+   selected mirror, packages the components, and publishes them. Only a
+   `release` event also uploads the all-in-one tarball to the GitHub release;
+   `workflow_dispatch` and `push` runs publish to the mirror without attaching a
+   release asset.
 4. `brew-upgrade` runs after a `release` event.
 
 Pushes to `ci/gh-*` are routed through `release-tiup-ci`, which calls this
-workflow without path filters, so workflow-only changes on that branch are still
-tested. `master` pushes ignore `OWNERS` and `.github/**`; a non-code merge does
-not publish a nightly.
+workflow and repeats most of its filters but does not ignore `.github/**`: a
+workflow-only change on that branch is still published (with a non-formal
+version) so the workflow itself gets exercised, while a docs-only push does not
+run it. `master` pushes ignore `OWNERS`, `.github/**`, `**.md` and `doc/**`; a
+docs-only merge does not publish a nightly.
 
 If `TIUP_SERVER` or `TIUP_COMP_KEY` is empty, the `release` job fails before any
 publish; there is no fallback to another mirror or another key.
@@ -85,13 +90,21 @@ publish; there is no fallback to another mirror or another key.
 4. Check the published component manifest: `signatures[].keyid` must equal the
    staging `index.json` owner key id.
 
+Step 3 reads the run after it finished, so it cannot prevent a publish to the
+wrong mirror: the `staging` environment has no reviewer gate, and a run whose
+`TIUP_SERVER` holds the production URL publishes the staging build to the
+production mirror before the fingerprint can be compared. Keep the `staging`
+secrets correct; check them when you set the environment up or rotate them.
+
 ## Rollback
 
 - Revert the workflow commit to restore the previous behavior, or
 - change the environment's `TIUP_SERVER` and `TIUP_COMP_KEY` together to point
   at another mirror.
-- Re-running a staging or other non-formal version overwrites it; released
-  `vX.Y.Z` versions are immutable.
+- Re-publishing a staging or other non-formal version overwrites it. The publish
+  path does not reject re-publishing a released `vX.Y.Z` either: the component's
+  owner can overwrite the archive of an existing version, so treat released
+  versions as immutable by convention and never re-publish them.
 
 ## Troubleshooting
 

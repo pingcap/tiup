@@ -161,13 +161,16 @@ jobs:
           b2sum bin/* >> ${checksum_file}
           cat ${checksum_file}
 
+      # Both artifacts outlive the run so an operator can re-run only the failed
+      # `release` legs: those legs download these files and a re-run never rebuilds
+      # them, so the retention window is the supported retry window.
       - name: Upload the tiup driver for publishing
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         uses: actions/upload-artifact@v7
         with:
           name: tiup-linux-amd64
           path: bin/tiup
-          retention-days: 1
+          retention-days: 14
           if-no-files-found: error
 
       - name: Upload the build output
@@ -177,7 +180,7 @@ jobs:
           path: |
             bin
             checksum.${{ matrix.os }}-${{ matrix.arch }}.txt
-          retention-days: 1
+          retention-days: 14
           if-no-files-found: error
 
   release:
