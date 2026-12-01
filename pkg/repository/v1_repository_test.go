@@ -14,15 +14,22 @@
 package repository
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	cjson "github.com/gibson042/canonicaljson-go"
 	"github.com/google/uuid"
@@ -32,6 +39,7 @@ import (
 	"github.com/pingcap/tiup/pkg/repository/v1manifest"
 	"github.com/pingcap/tiup/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Create a profile directory
@@ -279,6 +287,154 @@ func TestUpdateLocalRoot(t *testing.T) {
 	assert.Nil(t, err)
 }
 
+func TestUpdateLocalRootRetriesAfterHTTPTimeout(t *testing.T) {
+	oldRoot, oldKey := rootManifest(t)
+	nextRoot, nextKey := rootManifest(t)
+	finalRoot, finalKey := rootManifest(t)
+	nextRoot.Version = oldRoot.Version + 1
+	finalRoot.Version = nextRoot.Version + 1
+	oldRootJSON := serialize(t, oldRoot, oldKey)
+	nextRootJSON := serialize(t, nextRoot, oldKey, nextKey)
+	finalRootJSON := serialize(t, finalRoot, nextKey, finalKey)
+	oldTimestamp := serialize(t, timestampManifest(), oldKey)
+	finalTimestamp := serialize(t, timestampManifest(), finalKey)
+
+	profileDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(profileDir, "bin"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "bin/root.json"), []byte(oldRootJSON), 0644))
+	profile := localdata.NewProfile(profileDir, &localdata.TiUPConfig{})
+	local, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+
+	var finalRequests atomic.Int32
+	nextURL := FnameWithVersion(v1manifest.ManifestURLRoot, nextRoot.Version)
+	finalURL := FnameWithVersion(v1manifest.ManifestURLRoot, finalRoot.Version)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case nextURL:
+			_, _ = io.WriteString(w, nextRootJSON)
+		case finalURL:
+			if finalRequests.Add(1) == 1 {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = io.WriteString(w, finalRootJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+
+	require.ErrorIs(t, repo.updateLocalRoot(), context.DeadlineExceeded)
+	require.Equal(t, nextRoot.Version, local.ManifestVersion(v1manifest.RootManifestFilename(nextRoot.Version)))
+	_, err = v1manifest.ReadManifest(strings.NewReader(oldTimestamp), &v1manifest.Timestamp{}, local.KeyStore())
+	require.NoError(t, err, "the shared keys must still match the old trusted root")
+	root, err := repo.loadRoot()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot.Version, root.Version)
+
+	require.NoError(t, repo.updateLocalRoot(), "retry with the same repository and store")
+	root, err = repo.loadRoot()
+	require.NoError(t, err)
+	require.Equal(t, finalRoot.Version, root.Version)
+	_, err = v1manifest.ReadManifest(strings.NewReader(finalTimestamp), &v1manifest.Timestamp{}, local.KeyStore())
+	require.NoError(t, err)
+	reopened, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+	require.Equal(t, finalRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
+}
+
+func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
+	oldRoot, oldKey := rootManifest(t)
+	newRoot, newKey := rootManifest(t)
+	newRoot.Version = oldRoot.Version + 1
+	rootJSON := serialize(t, newRoot, oldKey, newKey)
+	rootURL := FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version)
+	profileDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(profileDir, "bin"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "bin/root.json"), []byte(serialize(t, oldRoot, oldKey)), 0644))
+	profile := localdata.NewProfile(profileDir, &localdata.TiUPConfig{})
+	local, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+
+	index, _ := indexManifest(t)
+	indexJSON := serialize(t, index, oldKey, newKey)
+	snapshot := snapshotManifest()
+	snapshot.Meta[v1manifest.ManifestURLRoot] = v1manifest.FileVersion{Version: newRoot.Version}
+	snapshot.Meta[v1manifest.ManifestURLIndex] = v1manifest.FileVersion{Version: index.Version, Length: uint(len(indexJSON))}
+	indexURL, _, err := snapshot.VersionedURL(v1manifest.ManifestURLIndex)
+	require.NoError(t, err)
+	snapshotJSON := serialize(t, snapshot, oldKey, newKey)
+	timestamp := timestampManifest()
+	timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+		Hashes: map[string]string{v1manifest.SHA256: hash(snapshotJSON)},
+		Length: uint(len(snapshotJSON)),
+	}
+	timestampJSON := serialize(t, timestamp, oldKey)
+	snapshot.Version++
+	rotatedSnapshotJSON := serialize(t, snapshot, newKey)
+	timestamp.Version++
+	timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+		Hashes: map[string]string{v1manifest.SHA256: hash(rotatedSnapshotJSON)},
+		Length: uint(len(rotatedSnapshotJSON)),
+	}
+	rotatedTimestampJSON := serialize(t, timestamp, newKey)
+
+	var rootRequests, snapshotRequests atomic.Int32
+	var rotated atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case v1manifest.ManifestURLTimestamp:
+			if rotated.Load() {
+				_, _ = io.WriteString(w, rotatedTimestampJSON)
+				return
+			}
+			_, _ = io.WriteString(w, timestampJSON)
+		case v1manifest.ManifestURLSnapshot:
+			snapshotRequests.Add(1)
+			if rotated.Load() {
+				_, _ = io.WriteString(w, rotatedSnapshotJSON)
+				return
+			}
+			_, _ = io.WriteString(w, snapshotJSON)
+		case indexURL:
+			_, _ = io.WriteString(w, indexJSON)
+		case rootURL:
+			if rootRequests.Add(1) == 1 {
+				<-r.Context().Done()
+				return
+			}
+			rotated.Store(true)
+			_, _ = io.WriteString(w, rootJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+
+	_, err = repo.FetchRootManifest()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, oldRoot.Version, local.ManifestVersion(v1manifest.ManifestFilenameRoot))
+	require.Equal(t, snapshot.Version-1, local.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
+	require.Zero(t, local.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
+
+	root, err := repo.FetchRootManifest()
+	require.NoError(t, err)
+	require.Equal(t, newRoot.Version, root.Version, "refresh must not skip rotation when the snapshot hash matches")
+	require.EqualValues(t, 2, rootRequests.Load())
+	require.EqualValues(t, 2, snapshotRequests.Load(), "reuse the first snapshot and fetch the replacement after rotation")
+	reopened, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+	require.Equal(t, newRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
+	require.Equal(t, timestamp.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
+	require.Equal(t, snapshot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
+	_, exists, err := reopened.LoadManifest(&v1manifest.Timestamp{})
+	require.NoError(t, err)
+	require.True(t, exists, "persisted timestamp must verify with the rotated keys")
+}
+
 func TestUpdateIndex(t *testing.T) {
 	// Test that updating succeeds with a valid manifest and local manifests.
 	mirror := MockMirror{
@@ -433,6 +589,249 @@ func TestEnsureManifests(t *testing.T) {
 	repo.PurgeTimestamp()
 	err = repo.ensureManifests()
 	assert.NotNil(t, err)
+}
+
+type gatedManifestMirror struct {
+	Mirror
+	resource string
+	entered  chan struct{}
+	release  chan struct{}
+	blocked  atomic.Bool
+	err      error
+}
+
+func (m *gatedManifestMirror) Fetch(resource string, maxSize int64) (io.ReadCloser, error) {
+	if resource == m.resource && m.blocked.CompareAndSwap(false, true) {
+		close(m.entered)
+		<-m.release
+		if m.err != nil {
+			return nil, m.err
+		}
+	}
+	return m.Mirror.Fetch(resource, maxSize)
+}
+
+type observedManifestMutex struct {
+	sync.Mutex
+	contended chan struct{}
+}
+
+func TestEnsureManifestsRetriesAfterHTTPTimeout(t *testing.T) {
+	for _, stage := range []string{"headers", "body"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+
+			local := v1manifest.NewMockManifests()
+			priv := setNewRoot(t, local)
+			index, _ := indexManifest(t)
+			indexJSON := serialize(t, index, priv)
+			snapshot := snapshotManifest()
+			snapshot.Meta[v1manifest.ManifestURLIndex] = v1manifest.FileVersion{
+				Version: index.Version,
+				Length:  uint(len(indexJSON)),
+			}
+			snapshotJSON := serialize(t, snapshot, priv)
+			timestamp := timestampManifest()
+			timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+				Hashes: map[string]string{v1manifest.SHA256: hash(snapshotJSON)},
+				Length: uint(len(snapshotJSON)),
+			}
+			timestampJSON := serialize(t, timestamp, priv)
+			indexURL, _, err := snapshot.VersionedURL(v1manifest.ManifestURLIndex)
+			require.NoError(t, err)
+
+			stalled := make(chan struct{})
+			var indexRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case v1manifest.ManifestURLTimestamp:
+					_, _ = io.WriteString(w, timestampJSON)
+				case v1manifest.ManifestURLSnapshot:
+					_, _ = io.WriteString(w, snapshotJSON)
+				case indexURL:
+					if indexRequests.Add(1) == 1 {
+						if stage == "body" {
+							w.Header().Set("Content-Length", strconv.Itoa(len(indexJSON)))
+							_, _ = io.WriteString(w, indexJSON[:1])
+							w.(http.Flusher).Flush()
+						}
+						close(stalled)
+						select {
+						case <-r.Context().Done():
+						case <-t.Context().Done():
+						}
+						return
+					}
+					_, _ = io.WriteString(w, indexJSON)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+			lock := &observedManifestMutex{contended: make(chan struct{})}
+			repo.manifestMu = lock
+			foreground := repo.WithOptions(Options{}).(*V1Repository)
+			backgroundDone := make(chan error, 1)
+			go func() {
+				_, err := repo.FetchIndexManifest()
+				backgroundDone <- err
+			}()
+
+			deadline := time.NewTimer(12 * time.Second)
+			defer deadline.Stop()
+			select {
+			case <-stalled:
+			case err := <-backgroundDone:
+				t.Fatalf("background refresh returned before reaching the stall: %v", err)
+			case <-deadline.C:
+				t.Fatal("background refresh did not reach the stall")
+			}
+
+			foregroundDone := make(chan error, 1)
+			go func() {
+				_, err := foreground.FetchIndexManifest()
+				foregroundDone <- err
+			}()
+			select {
+			case <-lock.contended:
+			case err := <-foregroundDone:
+				t.Fatalf("foreground refresh did not wait for the shared lock: %v", err)
+			case <-deadline.C:
+				t.Fatal("foreground refresh did not contend for the shared lock")
+			}
+			select {
+			case err := <-backgroundDone:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-deadline.C:
+				t.Fatal("background refresh did not time out")
+			}
+			select {
+			case err := <-foregroundDone:
+				require.NoError(t, err)
+			case <-deadline.C:
+				t.Fatal("foreground refresh did not finish after the timeout")
+			}
+			require.EqualValues(t, 2, indexRequests.Load())
+		})
+	}
+}
+
+func (m *observedManifestMutex) Lock() {
+	if m.TryLock() {
+		return
+	}
+	// Only the foreground refresh can contend while the background owns the lock.
+	close(m.contended)
+	m.Mutex.Lock()
+}
+
+func TestEnsureManifestsConcurrent(t *testing.T) {
+	const waitTimeout = 5 * time.Second
+	for _, derived := range []bool{false, true} {
+		for _, failFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("WithOptions=%t/firstError=%t", derived, failFirst), func(t *testing.T) {
+				oldRoot, oldKey := rootManifest(t)
+				newRoot, newKey := rootManifest(t)
+				newRoot.Version = oldRoot.Version + 1
+				oldRootJSON := serialize(t, oldRoot, oldKey)
+				newRootJSON := serialize(t, newRoot, oldKey, newKey)
+				profileDir := t.TempDir()
+				require.NoError(t, os.MkdirAll(filepath.Join(profileDir, "bin"), 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(profileDir, "bin/root.json"), []byte(oldRootJSON), 0644))
+				local, err := v1manifest.NewManifests(localdata.NewProfile(profileDir, &localdata.TiUPConfig{}))
+				require.NoError(t, err)
+
+				index, _ := indexManifest(t)
+				indexJSON := serialize(t, index, newKey)
+				snapshot := snapshotManifest()
+				snapshot.Meta[v1manifest.ManifestURLRoot] = v1manifest.FileVersion{Version: newRoot.Version}
+				snapshot.Meta[v1manifest.ManifestURLIndex] = v1manifest.FileVersion{Version: index.Version, Length: uint(len(indexJSON))}
+				snapshotJSON := serialize(t, snapshot, newKey)
+				timestamp := timestampManifest()
+				timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+					Hashes: map[string]string{v1manifest.SHA256: hash(snapshotJSON)},
+					Length: uint(len(snapshotJSON)),
+				}
+				rootURL := FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version)
+				indexURL := FnameWithVersion(v1manifest.ManifestURLIndex, index.Version)
+				mirror := &gatedManifestMirror{
+					Mirror: &MockMirror{Resources: map[string]string{
+						rootURL:                         newRootJSON,
+						indexURL:                        indexJSON,
+						v1manifest.ManifestURLSnapshot:  snapshotJSON,
+						v1manifest.ManifestURLTimestamp: serialize(t, timestamp, newKey),
+					}},
+					// The next root probe runs after the staged keys advance and before root.json is published.
+					resource: FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version+1),
+					entered:  make(chan struct{}),
+					release:  make(chan struct{}),
+				}
+				if failFirst {
+					// Fail after root rotation completes so the next caller can retry the index.
+					mirror.resource = indexURL
+					mirror.err = errors.New("injected index fetch failure")
+				}
+				repo := NewV1Repo(mirror, Options{}, local)
+				lock := &observedManifestMutex{contended: make(chan struct{})}
+				repo.manifestMu = lock
+				foreground := repo
+				if derived {
+					foreground = repo.WithOptions(Options{GOOS: "linux", GOARCH: "amd64"}).(*V1Repository)
+				}
+				var backgroundErr, foregroundErr error
+				backgroundDone := make(chan struct{})
+				var foregroundDone chan struct{}
+				waitForCompletion := func(name string, done <-chan struct{}) bool {
+					select {
+					case <-done:
+						return true
+					case <-time.After(waitTimeout):
+						t.Errorf("%s refresh did not finish after releasing the mirror gate", name)
+						return false
+					}
+				}
+				t.Cleanup(func() {
+					close(mirror.release)
+					backgroundFinished := waitForCompletion("background", backgroundDone)
+					foregroundFinished := foregroundDone != nil && waitForCompletion("foreground", foregroundDone)
+					if !backgroundFinished || !foregroundFinished || t.Failed() {
+						return
+					}
+					require.ErrorIs(t, backgroundErr, mirror.err)
+					require.NoError(t, foregroundErr)
+					root, err := repo.loadRoot()
+					require.NoError(t, err)
+					require.Equal(t, newRoot.Version, root.Version)
+				})
+				go func() {
+					backgroundErr = repo.ensureManifests()
+					close(backgroundDone)
+				}()
+				select {
+				case <-mirror.entered:
+				case <-backgroundDone:
+					t.Fatalf("background refresh returned before reaching the mirror gate: %v", backgroundErr)
+				case <-time.After(waitTimeout):
+					t.Fatalf("background refresh did not reach the mirror gate for %s", mirror.resource)
+				}
+
+				foregroundDone = make(chan struct{})
+				go func() {
+					foregroundErr = foreground.ensureManifests()
+					close(foregroundDone)
+				}()
+				select {
+				case <-lock.contended:
+				case <-foregroundDone:
+					t.Fatalf("foreground refresh returned without contending for the shared lock: %v", foregroundErr)
+				case <-time.After(waitTimeout):
+					t.Fatal("foreground refresh did not contend for the shared lock")
+				}
+			})
+		}
+	}
 }
 
 func TestLatestStableVersion(t *testing.T) {
