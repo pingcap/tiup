@@ -113,14 +113,22 @@ neither rollback option above removes it. Finish it instead:
 
 - Re-run only the failed jobs. The failed leg republishes its own components and
   overwrites the version it had already written; the legs that succeeded are not
-  re-run.
+  re-run, so the version stays the one the original run resolved.
 - A re-run downloads the `build` artifacts instead of rebuilding them, and those
   artifacts are kept for 14 days. Past that window, re-run all jobs of the same
-  run so `build` recreates them.
+  run so `build` recreates them; GitHub accepts a re-run for 30 days after the
+  run started.
+- A `master` push run can also be finished with `workflow_dispatch`, but pass
+  `git-ref: master` and only while `master` still points at the commit the run
+  built. A commit SHA is checked out detached, which derives a `-HEAD` version
+  instead of the original `-nightly-N` one.
 - Do not finish a `release` run with `workflow_dispatch`: a dispatch derives a
-  non-formal version from `git describe` and would publish that one instead of
-  the released `vX.Y.Z`. A `master` push run is reproducible that way only while
-  `master` still points at the commit the run built.
+  non-formal version from `git describe`, so it publishes that version instead
+  of the released `vX.Y.Z`.
+- Past both windows nothing in the workflow can recreate the artifacts. Run the
+  `Package components` and `Publish packages` steps of the failed leg locally
+  against the same mirror, passing the `REL_VER` the original run resolved, so
+  the components land under the original version.
 
 ## Troubleshooting
 
