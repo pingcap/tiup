@@ -31,9 +31,14 @@ function grafana_entry() (
         fi
         if [ "$destroyed" = false ]; then
             if [ -f "$state/meta.before-edit" ]; then
-                cp "$state/meta.before-edit" "$meta"
+                cp "$state/meta.before-edit" "$meta" || echo "could not restore the metadata: $meta"
             fi
-            tiup-cluster --yes destroy "$name" --force
+            if ! tiup-cluster --yes destroy "$name" --force; then
+                # The profile holds the metadata and the key a retry of the
+                # destroy needs: keep it, and say where it is.
+                echo "Destroy failed: the profile is kept in $state" >&2
+                exit "$status"
+            fi
         fi
         rm -rf "$state"
         exit "$status"

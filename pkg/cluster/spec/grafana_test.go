@@ -447,6 +447,9 @@ func TestGrafanaEntryCleanupMatches(t *testing.T) {
 	require.False(t, cleanup.Matches("2001:db8::1", 3000, ""))
 	require.False(t, cleanup.Matches("2001:db8::1", 3001, "/deploy/grafana-3000"))
 	require.False(t, cleanup.Matches("2001:db8::2", 3000, "/deploy/grafana-3000"))
+	// A null left in the list by a damaged metadata matches nothing, rather
+	// than fail the refresh.
+	require.False(t, (*GrafanaEntryCleanup)(nil).Matches("2001:db8::1", 3000, "/deploy/grafana-3000"))
 }
 
 func TestTopologyMergeKeepsGrafanaEntryCleanups(t *testing.T) {
