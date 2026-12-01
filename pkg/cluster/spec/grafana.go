@@ -95,10 +95,10 @@ type GrafanaSpec struct {
 // still owed. Should one outlive its entry after all, because the metadata
 // could not be rewritten or a refresh was cut off once it had committed, the
 // next refresh settles it at the cost of one read of the entry: an entry is
-// deleted only if it is the one recorded, address and deploy path, so one
-// written by somebody else in the meantime is left alone, at that address no
-// less than anywhere else, unless it repeats TiUP's entry word for word, as
-// Matches says. The record is a note for TiUP alone, not a managed
+// deleted only if it is the one recorded, address and deploy path and
+// nothing more, so one written by somebody else in the meantime is left
+// alone, at that address no less than anywhere else, unless it repeats TiUP's
+// entry word for word, as Matches says. The record is a note for TiUP alone, not a managed
 // instance, and carries nothing beyond the entry it stands for.
 type GrafanaEntryCleanup struct {
 	Host      string `yaml:"host,omitempty"`
@@ -131,7 +131,15 @@ func HostKey(host string) string {
 // not worth its cost, and is not done: it would take the revision of TiUP's
 // own write, which every refresh would have to persist and which is missing
 // after an upgrade, with a match by content as the fallback all the same.
+//
+// What an entry carries besides the address and the deploy path does tell:
+// TiUP writes those two and nothing else, so one with a field more was written
+// by somebody else (task.grafanaEntryPointsAt looks). A missing record, a
+// null left in a damaged metadata, matches nothing.
 func (c *GrafanaEntryCleanup) Matches(ip string, port int, deployDir string) bool {
+	if c == nil {
+		return false
+	}
 	return HostKey(c.Host) == HostKey(ip) && c.Port == port && c.DeployDir == deployDir
 }
 

@@ -171,9 +171,9 @@ func updateInstancesAndOps(ops []clientv3.Op, ins []spec.Instance, deleted set.S
 // have been handed over with detach-grafana and moved since, and its operator
 // may have updated the entry. What TiUP wrote for an instance it removed is
 // the exception, as nothing listens at that address any more. That entry is
-// known by what TiUP wrote, address and deploy path: whoever runs a Grafana
-// at the address later writes an entry of their own, which is not TiUP's to
-// delete.
+// known by what TiUP wrote, address and deploy path and no other field:
+// whoever runs a Grafana at the address later writes an entry of their own,
+// which is not TiUP's to delete.
 //
 // TiUP can tell that exception only by remembering the removal, since the
 // metadata no longer lists the instance afterwards. The removal is therefore
@@ -231,10 +231,18 @@ func grafanaEntryCleanupFor(instance spec.Instance) *spec.GrafanaEntryCleanup {
 
 // grafanaEntryPointsAt reports whether the discovery entry held in value is
 // the one a cleanup in cleanups stands for, as TiUP wrote it: address and
-// deploy path. A missing value, or one not in the form TiUP writes, is not
-// such a leftover.
+// deploy path, and no other field. A missing value, or one not in the form
+// TiUP writes, is not such a leftover.
 func grafanaEntryPointsAt(value []byte, cleanups []*spec.GrafanaEntryCleanup) bool {
 	if len(value) == 0 {
+		return false
+	}
+	// Decoding into the struct would pass over a field TiUP does not know. One
+	// that is there was written by somebody else, who only named the same
+	// address and path.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(value, &fields); err != nil || len(fields) != 3 ||
+		fields["ip"] == nil || fields["port"] == nil || fields["deploy_path"] == nil {
 		return false
 	}
 	var entry componentTopology
@@ -267,7 +275,8 @@ func readTopologyEntry(ctx context.Context, client *clientv3.Client, component s
 // entry a cleanup was waiting for is gone, whether the refresh deleted it or
 // the key was written since the read and the delete was skipped. A record left
 // behind costs the next refresh a read of the entry, and matches the entry
-// TiUP wrote, or one written since that repeats it word for word.
+// TiUP wrote, or one written since that repeats it word for word, with
+// nothing added.
 //
 // The record is dropped from the saved metadata, where UpdateMeta has just put
 // it: the in-memory topology still lists the removed instance and predates

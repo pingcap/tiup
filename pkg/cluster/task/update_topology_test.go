@@ -175,6 +175,18 @@ func TestUpdateGrafanaAndOps(t *testing.T) {
 			recorded: owed, settle: true, entry: entryAt("removed", 3000, "/srv/grafana"), read: true},
 		{name: "recorded cleanup does not reach an entry without a deploy path",
 			recorded: owed, settle: true, entry: `{"ip":"removed","port":3000}`, read: true},
+		// The address and the deploy path are all TiUP writes. Whoever added a
+		// field wrote the entry, and only named the same address and path.
+		{name: "recorded cleanup does not reach an entry that carries a field TiUP does not write",
+			recorded: owed, settle: true, read: true,
+			entry: `{"ip":"removed","port":3000,"deploy_path":"/deploy/grafana","owner":"somebody"}`},
+		// A null in the list, as a damaged metadata can hold, names no entry;
+		// the records around it still do.
+		{name: "a null record is passed over",
+			recorded: []*spec.GrafanaEntryCleanup{nil, owed[0], nil}, settle: true, read: true, delete: true,
+			entry: entry("removed", 3000)},
+		{name: "a list of nothing but null records matches no entry",
+			recorded: []*spec.GrafanaEntryCleanup{nil}, settle: true, read: true, entry: entry("removed", 3000)},
 		{name: "recorded cleanup with the entry already gone", recorded: owed, settle: true, read: true},
 		{name: "recorded and removed instances both count",
 			managed: []string{"gone"}, deleted: []string{"gone:3000"},
