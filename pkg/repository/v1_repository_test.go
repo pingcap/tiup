@@ -345,6 +345,75 @@ func TestUpdateLocalRootRetriesAfterHTTPTimeout(t *testing.T) {
 	require.Equal(t, finalRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
 }
 
+func TestFetchRootManifestRetriesRotationWithCachedSnapshot(t *testing.T) {
+	oldRoot, oldKey := rootManifest(t)
+	newRoot, newKey := rootManifest(t)
+	newRoot.Version = oldRoot.Version + 1
+	newRoot.Roles[v1manifest.ManifestTypeTimestamp] = oldRoot.Roles[v1manifest.ManifestTypeTimestamp]
+	rootJSON := serialize(t, newRoot, oldKey, newKey)
+	rootURL := FnameWithVersion(v1manifest.ManifestURLRoot, newRoot.Version)
+	profileDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(profileDir, "bin"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(profileDir, "bin/root.json"), []byte(serialize(t, oldRoot, oldKey)), 0644))
+	profile := localdata.NewProfile(profileDir, &localdata.TiUPConfig{})
+	local, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+
+	index, _ := indexManifest(t)
+	indexJSON := serialize(t, index, oldKey, newKey)
+	snapshot := snapshotManifest()
+	snapshot.Meta[v1manifest.ManifestURLRoot] = v1manifest.FileVersion{Version: newRoot.Version}
+	snapshot.Meta[v1manifest.ManifestURLIndex] = v1manifest.FileVersion{Version: index.Version, Length: uint(len(indexJSON))}
+	indexURL, _, err := snapshot.VersionedURL(v1manifest.ManifestURLIndex)
+	require.NoError(t, err)
+	snapshotJSON := serialize(t, snapshot, oldKey, newKey)
+	timestamp := timestampManifest()
+	timestamp.Meta[v1manifest.ManifestURLSnapshot] = v1manifest.FileHash{
+		Hashes: map[string]string{v1manifest.SHA256: hash(snapshotJSON)},
+		Length: uint(len(snapshotJSON)),
+	}
+	timestampJSON := serialize(t, timestamp, oldKey)
+
+	var rootRequests, snapshotRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case v1manifest.ManifestURLTimestamp:
+			_, _ = io.WriteString(w, timestampJSON)
+		case v1manifest.ManifestURLSnapshot:
+			snapshotRequests.Add(1)
+			_, _ = io.WriteString(w, snapshotJSON)
+		case indexURL:
+			_, _ = io.WriteString(w, indexJSON)
+		case rootURL:
+			if rootRequests.Add(1) == 1 {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = io.WriteString(w, rootJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repo := NewV1Repo(NewMirror(server.URL, MirrorOptions{}), Options{}, local)
+
+	_, err = repo.FetchRootManifest()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, oldRoot.Version, local.ManifestVersion(v1manifest.ManifestFilenameRoot))
+	require.Equal(t, snapshot.Version, local.ManifestVersion(v1manifest.ManifestFilenameSnapshot))
+	require.Zero(t, local.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
+
+	root, err := repo.FetchRootManifest()
+	require.NoError(t, err)
+	require.Equal(t, newRoot.Version, root.Version, "refresh must not skip rotation when the snapshot hash matches")
+	require.EqualValues(t, 2, rootRequests.Load())
+	require.EqualValues(t, 1, snapshotRequests.Load())
+	reopened, err := v1manifest.NewManifests(profile)
+	require.NoError(t, err)
+	require.Equal(t, newRoot.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameRoot))
+	require.Equal(t, timestamp.Version, reopened.ManifestVersion(v1manifest.ManifestFilenameTimestamp))
+}
+
 func TestUpdateIndex(t *testing.T) {
 	// Test that updating succeeds with a valid manifest and local manifests.
 	mirror := MockMirror{

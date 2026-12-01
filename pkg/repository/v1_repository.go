@@ -229,6 +229,8 @@ func (r *V1Repository) ensureManifests() error {
 	// Update snapshot.
 	snapshot, err := r.updateLocalSnapshot()
 	if err != nil {
+		// A retry must reconsider the timestamp that was not committed.
+		r.PurgeTimestamp()
 		return err
 	}
 
@@ -256,50 +258,32 @@ func (r *V1Repository) updateLocalSnapshot() (*v1manifest.Snapshot, error) {
 		return nil, err
 	}
 
-	var snapshot v1manifest.Snapshot
-	snapshotManifest, snapshotExists, err := r.local.LoadManifest(&snapshot)
-	if err != nil {
-		return nil, err
-	}
-
 	hash := tsManifest.Signed.(*v1manifest.Timestamp).SnapshotHash()
-	bytes, err := cjson.Marshal(snapshotManifest)
+	snapshot, err := r.loadSnapshot(&hash)
 	if err != nil {
 		return nil, err
 	}
-	hash256 := sha256.Sum256(bytes)
 
-	// TODO: check changed in fetchTimestamp by compared to the raw local snapshot instead of timestamp.
-	snapshotChanged := !snapshotExists || hash.Hashes[v1manifest.SHA256] != hex.EncodeToString(hash256[:])
-
-	if snapshotChanged {
-		manifest, err := r.fetchManifestWithHash(v1manifest.ManifestURLSnapshot, &snapshot, &hash)
+	// A prior refresh may have saved this snapshot before root rotation failed.
+	root, err := r.loadRoot()
+	if err != nil {
+		return nil, err
+	}
+	if requiredVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version; requiredVersion > root.Version {
+		if err := r.updateLocalRoot(); err != nil {
+			return nil, err
+		}
+		root, err = r.loadRoot()
 		if err != nil {
 			return nil, err
 		}
-
-		// Persistent the snapshot first and prevent the snapshot.json/timestamp.json inconsistent
-		// 1. timestamp.json is fetched every time
-		// 2. when interrupted after timestamp.json been saved but snapshot.json have not, the snapshot.json is not going to be updated anymore
-		err = r.local.SaveManifest(manifest, v1manifest.ManifestFilenameSnapshot)
+		if root.Version < requiredVersion {
+			return nil, errors.Errorf("snapshot requires root version %d, but mirror provided up to version %d", requiredVersion, root.Version)
+		}
+		// Revalidate the snapshot with the newly trusted keys.
+		snapshot, err = r.loadSnapshot(&hash)
 		if err != nil {
 			return nil, err
-		}
-
-		// Update root if needed and restart the update process
-		var oldRoot v1manifest.Root
-		_, _, err = r.local.LoadManifest(&oldRoot)
-		if err != nil {
-			return nil, err
-		}
-		newRootVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version
-
-		if newRootVersion > oldRoot.Version {
-			err := r.updateLocalRoot()
-			if err != nil {
-				return nil, err
-			}
-			return r.updateLocalSnapshot()
 		}
 	}
 
@@ -310,6 +294,35 @@ func (r *V1Repository) updateLocalSnapshot() (*v1manifest.Snapshot, error) {
 		}
 	}
 
+	return snapshot, nil
+}
+
+// loadSnapshot returns a verified snapshot, fetching and saving it if the
+// local copy does not match the timestamp. Save it before committing the timestamp.
+func (r *V1Repository) loadSnapshot(hash *v1manifest.FileHash) (*v1manifest.Snapshot, error) {
+	var snapshot v1manifest.Snapshot
+	manifest, exists, err := r.local.LoadManifest(&snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		data, err := cjson.Marshal(manifest)
+		if err != nil {
+			return nil, err
+		}
+		hash256 := sha256.Sum256(data)
+		if hash.Hashes[v1manifest.SHA256] == hex.EncodeToString(hash256[:]) {
+			return &snapshot, nil
+		}
+	}
+
+	manifest, err = r.fetchManifestWithHash(v1manifest.ManifestURLSnapshot, &snapshot, hash)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.local.SaveManifest(manifest, v1manifest.ManifestFilenameSnapshot); err != nil {
+		return nil, err
+	}
 	return &snapshot, nil
 }
 
