@@ -15,8 +15,10 @@
 package manager
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tiup/pkg/cluster/spec"
@@ -158,7 +160,8 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		nodes  []string // detach targets, defaults to n1:3000
 		modify func(*spec.ClusterMeta)
 		other  bool
-		want   string
+		want   string // expected in the error that stops the detach
+		warn   string // expected in the warning about settings the check could not place
 	}{
 		{name: "default shared host and sibling directories"},
 		{name: "Grafana nested in PD", modify: func(m *spec.ClusterMeta) {
@@ -183,7 +186,8 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		{name: "relative instance deploy dir after edit-config", modify: func(m *spec.ClusterMeta) {
 			// A relative recorded path resolves against the remote login
 			// home, which the metadata does not record: it can be /root for
-			// root or any custom home for a pre-existing account.
+			// root or any custom home for a pre-existing account. What TiUP
+			// records itself must be set straight; it is not warned about.
 			m.Topology.TiDBServers[0].DeployDir = "tidb-deploy-4000"
 		}, want: "absolute literal path"},
 		{name: "TiFlash external cache", modify: func(m *spec.ClusterMeta) {
@@ -199,7 +203,10 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		}},
 		{name: "relative override", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["paths.data"] = "data"
-		}, want: "absolute literal path"},
+		}, warn: `paths.data = "data"`},
+		{name: "override with a character no plain path has", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["paths.data"] = "/srv/grafana:data"
+		}, warn: `paths.data = "/srv/grafana:data"`},
 		{name: "managed shell glob", modify: func(m *spec.ClusterMeta) {
 			m.Topology.PDServers[0].DeployDir = "/srv/pd*"
 			m.Topology.Grafanas[0].DeployDir = "/srv/pd-grafana"
@@ -238,24 +245,26 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			m.Topology.Grafanas[0].DeployDir = "/root/tidb-deploy-4000/grafana-3000"
 		}, want: "absolute literal path"},
 		{name: "empty override", modify: func(m *spec.ClusterMeta) {
+			// Empty leaves Grafana's default, which lies below the deploy
+			// directory.
 			m.Topology.Grafanas[0].Config["paths.logs"] = ""
-		}, want: "absolute literal path"},
+		}},
 		{name: "environment provider", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["paths.plugins"] = "/srv/$__env{PLUGIN_DIR}"
-		}, want: "whitespace or shell metacharacters"},
+		}, warn: `paths.plugins = "/srv/$__env{PLUGIN_DIR}"`},
 		{name: "different host does not block", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[1].Config = map[string]string{"paths.data": "$__env{DATA_DIR}"}
 		}},
-		{name: "same manage host validates other Grafana paths", modify: func(m *spec.ClusterMeta) {
+		{name: "setting of another managed Grafana on the host is reported", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[1].ManageHost = "n1"
 			m.Topology.Grafanas[1].Config = map[string]string{"paths.data": "$__env{DATA_DIR}"}
-		}, want: "absolute literal path"},
+		}, warn: `node n2:3001: paths.data = "$__env{DATA_DIR}"`},
 		{name: "path prefix is not overlap", modify: func(m *spec.ClusterMeta) {
 			m.Topology.TiDBServers[0].DeployDir = "/home/tidb/deploy/grafana-3000-other"
 		}},
 		{name: "cross cluster parent", other: true, modify: func(m *spec.ClusterMeta) {
 			m.Topology.PDServers[0].DeployDir = "/home/tidb/deploy"
-		}, want: "cluster \"other\""},
+		}, want: `cluster "other"`},
 		{name: "IPv6 compressed and expanded spellings", nodes: []string{"[2001:db8::1]:3000"}, modify: func(m *spec.ClusterMeta) {
 			// One machine recorded as a compressed literal on Grafana and as
 			// an expanded literal on PD: comparing recorded strings would
@@ -273,13 +282,14 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
 			m.Topology.Grafanas[0].Config["database.url"] = "/home/tidb/data/pd-2379/grafana.db"
 		}, want: "database.url"},
-		{name: "sqlite-prefixed database url", modify: func(m *spec.ClusterMeta) {
-			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
-			m.Topology.Grafanas[0].Config["database.url"] = "sqlite:///home/tidb/data/pd-2379/grafana.db"
-		}, want: "database.url"},
 		{name: "database path in managed directory", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["database.path"] = "/home/tidb/deploy/pd-2379/grafana.db"
 		}, want: "database.path"},
+		{name: "quoted database path is read without the quotes", modify: func(m *spec.ClusterMeta) {
+			// TiUP writes the quotes into grafana.ini, and the INI library
+			// Grafana reads the file with takes them off again.
+			m.Topology.Grafanas[0].Config["database.path"] = `"/home/tidb/deploy/pd-2379/grafana.db"`
+		}, want: `database.path "/home/tidb/deploy/pd-2379/grafana.db" overlaps`},
 		{name: "global database url", modify: func(m *spec.ClusterMeta) {
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
 			m.Topology.ServerConfigs.Grafana = map[string]string{"database.url": "/home/tidb/data/pd-2379/grafana.db"}
@@ -287,72 +297,64 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		{name: "external database url does not block", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["database.url"] = "mysql://user:secret@db.example.com:3306/grafana"
 		}},
+		{name: "SQLite database url is reported", modify: func(m *spec.ClusterMeta) {
+			// A URL with its own syntax, which TiUP does not follow.
+			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
+			m.Topology.Grafanas[0].Config["database.url"] = "sqlite:///home/tidb/data/pd-2379/grafana.db"
+		}, warn: `database.url = "sqlite:///home/tidb/data/pd-2379/grafana.db"`},
 		{name: "relative database path stays covered", modify: func(m *spec.ClusterMeta) {
-			// Resolves inside paths.data (or the working directory), both of
+			// Resolves below paths.data (or the working directory), both of
 			// which the deploy or paths.data entries already cover.
 			m.Topology.Grafanas[0].Config["database.path"] = "grafana.db"
 		}},
-		{name: "dot-dot database path rejected", modify: func(m *spec.ClusterMeta) {
+		{name: "dot-dot database path is reported", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["database.path"] = "../../etc/grafana/grafana.db"
-		}, want: "can resolve outside"},
-		{name: "net-climbing database path rejected", modify: func(m *spec.ClusterMeta) {
+		}, warn: `database.path = "../../etc/grafana/grafana.db"`},
+		{name: "net-climbing database path is reported", modify: func(m *spec.ClusterMeta) {
 			// The first dot-dot cancels against "data"; the second one
 			// still climbs above the base, so the location is unknown.
 			m.Topology.Grafanas[0].Config["database.path"] = "data/../../pd-data/grafana.db"
-		}, want: "can resolve outside"},
+		}, warn: `database.path = "data/../../pd-data/grafana.db"`},
 		{name: "cancelling dot-dot database path stays covered", modify: func(m *spec.ClusterMeta) {
 			// "data/.." resolves back to the base itself, so the file stays
 			// inside the protected data directory.
 			m.Topology.Grafanas[0].Config["database.path"] = "data/../grafana.db"
 		}},
-		{name: "database path from the environment rejected", modify: func(m *spec.ClusterMeta) {
+		{name: "database path with a percent escape is reported", modify: func(m *spec.ClusterMeta) {
+			// Grafana hands the path to SQLite in a file: URI, where %2D
+			// reads as "-", into the directory of a managed PD here.
+			m.Topology.Grafanas[0].Config["database.path"] = "/home/tidb/deploy/pd%2D2379/grafana.db"
+		}, warn: `database.path = "/home/tidb/deploy/pd%2D2379/grafana.db"`},
+		{name: "database path from the environment is reported", modify: func(m *spec.ClusterMeta) {
 			// Grafana expands the expression before using the path, so the
 			// file can be anywhere.
 			m.Topology.Grafanas[0].Config["database.path"] = "$__env{GRAFANA_DB}"
-		}, want: "configuration expression"},
-		{name: "database path with an expression inside rejected", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.path"] = "/srv/$__env{DB_DIR}/grafana.db"
-		}, want: "configuration expression"},
-		{name: "database url with parameters", modify: func(m *spec.ClusterMeta) {
-			// The parameters only tune the connection, and never reach a
-			// shell of TiUP's.
-			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
-			m.Topology.Grafanas[0].Config["database.url"] = "sqlite3:///home/tidb/data/pd-2379/grafana.db?cache=private&mode=rwc&_journal_mode=WAL"
-		}, want: "database.url"},
-		{name: "database url with parameters does not block elsewhere", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.url"] = "sqlite3:///srv/grafana/grafana.db?cache=private&mode=rwc&_journal_mode=WAL"
-		}},
+		}, warn: `database.path = "$__env{GRAFANA_DB}"`},
+		{name: "database path with a space is reported", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["database.path"] = "/srv/grafana data/grafana.db"
+		}, warn: `database.path = "/srv/grafana data/grafana.db"`},
 		{name: "connection string inside PD data", modify: func(m *spec.ClusterMeta) {
 			// Grafana hands a connection string to the database driver as it
-			// is, so it alone decides where the database file is.
+			// is, so a plain path is all TiUP can read in it.
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
 			m.Topology.Grafanas[0].Config["database.connection_string"] = "/home/tidb/data/pd-2379/grafana.db"
 		}, want: "database.connection_string"},
-		{name: "connection string as file URI inside PD data", modify: func(m *spec.ClusterMeta) {
+		{name: "connection string in its own syntax is reported", modify: func(m *spec.ClusterMeta) {
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
 			m.Topology.Grafanas[0].Config["database.connection_string"] = "file:/home/tidb/data/pd-2379/grafana.db?cache=shared&mode=rwc"
-		}, want: "database.connection_string"},
-		{name: "connection string relative to the working directory does not block", modify: func(m *spec.ClusterMeta) {
-			// The form that turns on write-ahead logging in Grafana 7.x.
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "file:data/grafana.db?cache=private&mode=rwc&_journal_mode=WAL"
-		}},
-		{name: "connection string of an external database does not block", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "grafana:secret@tcp(db.example.com:3306)/grafana"
-		}},
-		{name: "connection string of an in-memory database does not block", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "file::memory:?cache=shared"
-		}},
-		{name: "connection string from the environment rejected", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "$__env{GRAFANA_CONNECTION}"
-		}, want: "configuration expression"},
-		{name: "connection string with an encoded path rejected", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "file:/srv/pd%2Ddata/grafana.db"
-		}, want: "file: URI"},
-		{name: "connection string naming an authority rejected", modify: func(m *spec.ClusterMeta) {
-			m.Topology.Grafanas[0].Config["database.connection_string"] = "file://localhost/srv/grafana.db"
-		}, want: "file: URI"},
+		}, warn: `database.connection_string = "file:/home/tidb/data/pd-2379/grafana.db?cache=shared&mode=rwc"`},
+		{name: "connection string as a file URI for an external database is reported", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["database.connection_string"] = "file://db.example.com/srv/grafana.db"
+		}, warn: `database.connection_string = "file://db.example.com/srv/grafana.db"`},
 		{name: "any absolute setting is protected", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["log.file.file"] = "/home/tidb/deploy/pd-2379/grafana.log"
+		}, want: "log.file.file"},
+		{name: "quoted setting is protected", modify: func(m *spec.ClusterMeta) {
+			m.Topology.ServerConfigs.Grafana = map[string]string{"security.cert_file": `"/home/tidb/data/pd-2379/server.crt"`}
+			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
+		}, want: `security.cert_file "/home/tidb/data/pd-2379/server.crt" overlaps`},
+		{name: "setting in single quotes is protected", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["log.file.file"] = "'/home/tidb/deploy/pd-2379/grafana.log'"
 		}, want: "log.file.file"},
 		{name: "global setting is protected", modify: func(m *spec.ClusterMeta) {
 			m.Topology.ServerConfigs.Grafana = map[string]string{"security.cert_file": "/home/tidb/data/pd-2379/server.crt"}
@@ -370,9 +372,16 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		{name: "setting at the root does not block", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["auth.signout_redirect_url"] = "/"
 		}},
-		{name: "setting escaping Grafana's directories rejected", modify: func(m *spec.ClusterMeta) {
+		{name: "quoted relative setting does not block", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["dashboards.json.path"] = `"dashboards"`
+		}},
+		{name: "setting escaping Grafana's directories is reported", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["dashboards.json.path"] = "../../dashboards"
-		}, want: "can resolve outside"},
+		}, warn: `dashboards.json.path = "../../dashboards"`},
+		{name: "setting ending in a backslash is reported", modify: func(m *spec.ClusterMeta) {
+			// grafana.ini continues it with the next line of the file.
+			m.Topology.Grafanas[0].Config["dashboards.json.path"] = "/srv/dashboards\\"
+		}, warn: `dashboards.json.path = "/srv/dashboards\\"`},
 		{name: "relative setting stays covered", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["dashboards.json.path"] = "dashboards"
 		}},
@@ -384,13 +393,15 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 		}},
 		{name: "expression in a log setting is left alone", modify: func(m *spec.ClusterMeta) {
 			// Outside paths.* and the database location, where a value leads
-			// is not followed: rejecting it would block detach over a setting
-			// that is no location at all.
+			// is not followed: reporting it would raise an alarm over a
+			// setting that is no location at all.
 			m.Topology.Grafanas[0].Config["log.file.file"] = "$__env{GRAFANA_LOG}"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newGrafanaDetachTestManager(t)
+			var output bytes.Buffer
+			m.logger.SetStderr(&output)
 			metadata := grafanaDetachTestMetadata(t)
 			if tc.other {
 				other := grafanaDetachTestMetadata(t)
@@ -409,14 +420,48 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			err = m.DetachGrafana("test", nodes, true)
 			if tc.want == "" {
 				require.NoError(t, err)
+				if tc.warn == "" {
+					require.NotContains(t, output.String(), "cannot tell where")
+				} else {
+					require.Contains(t, output.String(), tc.warn)
+				}
 				return
 			}
 			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, output.String(), "cannot tell where")
 			after, err := os.ReadFile(m.specManager.Path("test", "meta.yaml"))
 			require.NoError(t, err)
 			require.Equal(t, before, after)
 		})
 	}
+}
+
+// TestDetachGrafanaWarnsAboutUntoldSettings follows a detach that goes ahead
+// although the directory check could not place two settings: the warning lists
+// each of them before the confirmation, and the metadata is saved.
+func TestDetachGrafanaWarnsAboutUntoldSettings(t *testing.T) {
+	m := newGrafanaDetachTestManager(t)
+	var output bytes.Buffer
+	m.logger.SetStderr(&output)
+	metadata := grafanaDetachTestMetadata(t)
+	metadata.Topology.Grafanas[0].Config["database.path"] = "/home/tidb/deploy/pd%2D2379/grafana.db"
+	metadata.Topology.Grafanas[1].ManageHost = "n1"
+	metadata.Topology.Grafanas[1].Config = map[string]string{"paths.data": "$__env{DATA_DIR}"}
+	require.NoError(t, spec.SaveClusterMeta("test", metadata))
+
+	require.NoError(t, m.DetachGrafana("test", []string{"n1:3000"}, true))
+
+	warning := output.String()
+	head := "TiUP cannot tell where 2 Grafana setting(s) keep files, and has not checked them:"
+	require.Contains(t, warning, head)
+	require.Contains(t, warning, `cluster "test" node n1:3000: database.path = "/home/tidb/deploy/pd%2D2379/grafana.db" (it is not a plain path)`)
+	require.Contains(t, warning, `cluster "test" node n2:3001: paths.data = "$__env{DATA_DIR}" (it is not a plain absolute path)`)
+	require.Contains(t, warning, "If one of them names a place inside a directory TiUP manages, a later scale-in, destroy or clean of this profile deletes or overwrites it.")
+	// It comes with what else the operator is asked to weigh, ahead of the question.
+	require.Greater(t, strings.Index(warning, head), strings.Index(warning, "There is no supported reattach command."))
+	after, err := spec.ClusterMetadata("test")
+	require.NoError(t, err)
+	require.Len(t, after.Topology.Grafanas, 1)
 }
 
 func TestGrafanaDetachPathsOverlap(t *testing.T) {

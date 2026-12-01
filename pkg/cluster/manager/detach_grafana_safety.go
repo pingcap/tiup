@@ -15,6 +15,7 @@
 package manager
 
 import (
+	"bytes"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tiup/pkg/cluster/spec"
 	"github.com/pingcap/tiup/pkg/set"
+	"gopkg.in/ini.v1"
 )
 
 // grafanaDetachDir records one location — a directory occupied by a detached
@@ -36,6 +38,16 @@ type grafanaDetachDir struct {
 	path    string
 }
 
+// grafanaDetachUnresolved is a Grafana setting whose location the directory
+// check could not tell. It is reported to the operator, who judges it.
+type grafanaDetachUnresolved struct {
+	cluster string
+	node    string
+	setting string
+	value   string
+	reason  string
+}
+
 // grafanaDetachHostKey returns the key under which the same-host directory
 // check groups paths: the same IPv6 machine can be spelled compressed or
 // expanded (and an IPv4-mapped literal duplicates its IPv4 form), and
@@ -47,7 +59,8 @@ func grafanaDetachHostKey(host string) string {
 }
 
 // validateGrafanaDetachDirs rejects a detach whose Grafana directories overlap
-// any directory TiUP still manages.
+// any directory TiUP still manages, and reports the Grafana settings whose
+// location it could not tell.
 //
 // Detach promises that remote files are left untouched, but later lifecycle
 // operations keep cleaning up recorded directories through a shell: destroy
@@ -62,24 +75,29 @@ func grafanaDetachHostKey(host string) string {
 //
 // What TiUP may still delete or rewrite is known from its own code: destroy,
 // scale-in, clean and `tls disable --clean-certificate`, which
-// TestDetachCheckCoversWhatTiUPDeletes runs against this check. Only the paths
-// they record are compared, and those must be absolute literals, since a
-// relative path resolves against the remote login home, which the metadata
-// does not record. Remote symlinks and mounts are invisible here, and a
-// deployment made after the detach is not known yet; the operator is asked to
-// verify the actual layout for those. Grafana's own settings are judged by
-// grafanaDetachConfigDirs, which also says what it leaves out.
-func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postDetach *spec.ClusterMeta, targets []spec.Instance) error {
+// TestDetachCheckCoversWhatTiUPDeletes runs against this check. The paths
+// TiUP records for them must be absolute literals, and a detach is refused
+// while one is not: a relative path resolves against the remote login home,
+// which the metadata does not record, and the operator can set the record
+// straight with edit-config alone. A Grafana setting is another matter, for
+// Grafana reads its settings in ways that are not worth following one by one;
+// one the check cannot place is reported instead, for the operator to judge
+// (grafanaDetachConfigDirs). Remote symlinks and mounts are invisible here,
+// and a deployment made after the detach is not known yet; the operator is
+// asked to verify the actual layout for those.
+func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postDetach *spec.ClusterMeta, targets []spec.Instance) ([]grafanaDetachUnresolved, error) {
 	// Collect the directories the detached instances occupy, grouped by
 	// manage host. These are the paths TiUP must never touch again.
 	protected := make(map[string][]grafanaDetachDir)
+	var unresolved []grafanaDetachUnresolved
 	for _, instance := range targets {
-		dirs, err := grafanaDetachInstanceDirs(name, postDetach, instance)
+		dirs, unplaced, err := grafanaDetachInstanceDirs(name, postDetach, instance)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		host := grafanaDetachHostKey(instance.GetManageHost())
 		protected[host] = append(protected[host], dirs...)
+		unresolved = append(unresolved, unplaced...)
 	}
 	// Collect the directories TiUP may still clean up or rewrite on those
 	// hosts, from every cluster in the profile. The detached cluster
@@ -87,18 +105,18 @@ func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postD
 	// from disk.
 	names, err := specManager.List()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, cluster := range names {
 		metadata := postDetach
 		if cluster != name {
 			metadata = &spec.ClusterMeta{}
 			if err := specManager.Metadata(cluster, metadata); err != nil {
-				return errors.Annotatef(err, "cannot check directories recorded for cluster %q in this profile", cluster)
+				return nil, errors.Annotatef(err, "cannot check directories recorded for cluster %q in this profile", cluster)
 			}
 		}
 		if metadata.Topology == nil {
-			return errors.Errorf("cannot check directories: cluster %q has no topology in its metadata", cluster)
+			return nil, errors.Errorf("cannot check directories: cluster %q has no topology in its metadata", cluster)
 		}
 		// Instance directories of every component deployed on the affected
 		// hosts, with what their settings place outside them: Grafana's
@@ -110,11 +128,12 @@ func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postD
 				if len(protected[host]) == 0 {
 					continue
 				}
-				dirs, err := grafanaDetachInstanceDirs(cluster, metadata, instance)
+				dirs, unplaced, err := grafanaDetachInstanceDirs(cluster, metadata, instance)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				managed[host] = append(managed[host], dirs...)
+				unresolved = append(unresolved, unplaced...)
 			}
 		}
 		// Monitored (node_exporter / blackbox_exporter) directories on the
@@ -135,7 +154,7 @@ func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postD
 			}
 			dirs, err := grafanaDetachMonitoredDirs(cluster, metadata)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			managed[host] = append(managed[host], dirs...)
 		}
@@ -145,21 +164,21 @@ func validateGrafanaDetachDirs(specManager *spec.SpecManager, name string, postD
 			for _, dir := range dirs {
 				for _, target := range protected[host] {
 					if grafanaDetachPathsOverlap(target.path, dir.path) {
-						return errors.Errorf("cannot detach Grafana %s: %s %q overlaps cluster %q node %s %s %q on host %s", target.node, target.kind, target.path, dir.cluster, dir.node, dir.kind, dir.path, host)
+						return nil, errors.Errorf("cannot detach Grafana %s: %s %q overlaps cluster %q node %s %s %q on host %s", target.node, target.kind, target.path, dir.cluster, dir.node, dir.kind, dir.path, host)
 					}
 				}
 			}
 		}
 	}
-	return nil
+	return unresolved, nil
 }
 
 // grafanaDetachInstanceDirs returns the locations occupied by one instance:
 // deploy, log and (possibly multiple) data directories, plus the
 // component-specific overrides that live outside them, such as the locations
 // Grafana's settings name (grafanaDetachConfigDirs), or the TiFlash remote
-// cache dir.
-func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, instance spec.Instance) ([]grafanaDetachDir, error) {
+// cache dir. Along come the Grafana settings whose location could not be told.
+func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, instance spec.Instance) ([]grafanaDetachDir, []grafanaDetachUnresolved, error) {
 	id := instance.ID()
 	// Every recorded path must be an absolute literal before anything else:
 	// lifecycle cleanup passes the recorded values to an unquoted shell, a
@@ -177,7 +196,7 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 			continue
 		}
 		if err := grafanaDetachValidateRecordedPath(cluster, id, dir.kind, dir.raw); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	for raw := range strings.SplitSeq(instance.DataDir(), ",") {
@@ -185,7 +204,7 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 			continue
 		}
 		if err := grafanaDetachValidateRecordedPath(cluster, id, "data", raw); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	dirs := []grafanaDetachDir{
@@ -195,6 +214,7 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 	for _, dir := range spec.MultiDirAbs(metadata.User, instance.DataDir()) {
 		dirs = append(dirs, grafanaDetachDir{cluster, id, "data", dir})
 	}
+	var unresolved []grafanaDetachUnresolved
 	switch instance.ComponentName() {
 	case spec.ComponentGrafana:
 		// What Grafana runs with: the global settings overridden by the
@@ -204,20 +224,18 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 			config = make(map[string]string)
 		}
 		maps.Copy(config, instance.(*spec.GrafanaInstance).InstanceSpec.(*spec.GrafanaSpec).Config)
-		settings, err := grafanaDetachConfigDirs(cluster, id, config)
-		if err != nil {
-			return nil, err
-		}
+		settings, unplaced := grafanaDetachConfigDirs(cluster, id, config)
 		dirs = append(dirs, settings...)
+		unresolved = append(unresolved, unplaced...)
 	case spec.ComponentTiFlash:
 		config := instance.(*spec.TiFlashInstance).InstanceSpec.(*spec.TiFlashSpec).Config
 		if value, found := config[spec.TiFlashRemoteCacheDir]; found {
 			dir, ok := value.(string)
 			if !ok {
-				return nil, errors.Errorf("cannot determine cluster %q node %s %s directory: the recorded value is not a plain string, which lifecycle cleanup would fail on; fix it with `tiup cluster edit-config %s` before detaching", cluster, id, spec.TiFlashRemoteCacheDir, cluster)
+				return nil, nil, errors.Errorf("cannot determine cluster %q node %s %s directory: the recorded value is not a plain string, which lifecycle cleanup would fail on; fix it with `tiup cluster edit-config %s` before detaching", cluster, id, spec.TiFlashRemoteCacheDir, cluster)
 			}
 			if err := grafanaDetachValidateRecordedPath(cluster, id, spec.TiFlashRemoteCacheDir, dir); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			dirs = append(dirs, grafanaDetachDir{cluster, id, spec.TiFlashRemoteCacheDir, dir})
 		}
@@ -225,106 +243,145 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 	for i := range dirs {
 		dirs[i].path = filepath.Clean(dirs[i].path)
 	}
-	return dirs, nil
+	return dirs, unresolved, nil
 }
 
 // grafanaDetachConfigDirs returns the locations a Grafana instance keeps files
-// in beyond its own directories, as far as its settings tell, and rejects a
-// setting whose location it cannot tell. config is what Grafana runs with: the
-// global settings overridden by the instance's own.
+// in beyond its own directories, as far as its settings tell, along with the
+// settings whose location it could not tell. Those are left to the operator,
+// who is warned about them, rather than refused: telling every one would mean
+// following each way Grafana has of reading a setting. config is what Grafana
+// runs with: the global settings overridden by the instance's own.
 //
-// A setting is judged by its value alone, for TiUP does not follow how Grafana
-// reads each one:
+// A setting is read the way Grafana reads it, from the INI file TiUP writes
+// with the same library (grafanaSettingAsRead), and then:
 //
 //   - Any setting whose value is an absolute path is protected as written,
 //     whether or not it names a location. Protecting one that does not costs
 //     nothing, and a log file or a certificate is covered without listing the
-//     settings that name them. Any other value names no file outside the
-//     instance's directories, unless it is a relative path escaping its base,
-//     which is rejected.
-//   - paths.* and the database location place Grafana's own state, and more
-//     is asked of them: an absolute value must be a plain one, paths.* may not
-//     be relative at all, and a value that leans on the environment, with $,
-//     is rejected, since where it leads cannot be told.
+//     settings that name them.
+//   - paths.* and the database location place Grafana's own state, and are
+//     followed only where the value is a plain path (grafanaDetachPlainPath).
+//     Nothing reads anything into those: not the INI file, not a $ expression,
+//     not the URI SQLite is given for the database. A plain relative
+//     database.path lies below paths.data, and a database url with another
+//     scheme addresses an external database.
+//   - Anything else in those settings, and in any setting a relative path
+//     that escapes or a value that ends in a backslash, is returned as not
+//     told.
 //
-// A relative path that does not escape gets no entry of its own: TiUP starts
-// Grafana in its deploy directory, with its home path below it
-// (embed/templates/scripts/run_grafana.sh.tpl), which is where such a path
-// resolves. A database connection string is read as the SQLite driver reads
-// it: an optional file: prefix, then the path, then ? and the parameters.
+// A relative path that stays inside, in any setting but paths.*, gets no
+// entry of its own: TiUP starts Grafana in its deploy directory, with its
+// home path below it (embed/templates/scripts/run_grafana.sh.tpl), which is
+// where such a path resolves.
 //
-// Left out on purpose: an expression in any other setting, since refusing it
-// would hold up a detach over a password that names no location; and whatever
-// Grafana takes from its environment or command line. The unit and the start
-// script TiUP writes provide neither, so either means Grafana is started in a
-// way the metadata does not record.
-func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]grafanaDetachDir, error) {
+// Left out on purpose, and not reported: an expression or a %(name)s
+// reference in any setting other than those above, for most of them name no
+// location at all, a password say; and whatever Grafana takes from its
+// environment or command line, for the unit and the start script TiUP writes
+// provide none. Either means Grafana is started in a way the metadata does
+// not record.
+func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]grafanaDetachDir, []grafanaDetachUnresolved) {
 	var dirs []grafanaDetachDir
+	var unresolved []grafanaDetachUnresolved
+	cannotPlace := func(key, reason string) {
+		unresolved = append(unresolved, grafanaDetachUnresolved{cluster, id, key, config[key], reason})
+	}
 	for _, key := range slices.Sorted(maps.Keys(config)) {
-		value := config[key]
+		read, ok := grafanaSettingAsRead(config[key])
+		if !ok {
+			cannotPlace(key, "grafana.ini cannot hold it as recorded")
+			continue
+		}
+		plain, absolute := grafanaDetachPlainPath(read), filepath.IsAbs(read)
 		switch key {
 		case "paths.data", "paths.logs", "paths.plugins", "paths.provisioning":
-			if err := grafanaDetachValidateRecordedPath(cluster, id, key, value); err != nil {
-				return nil, err
+			switch {
+			case read == "":
+				// Grafana's default lies below the deploy directory.
+			case plain && absolute:
+				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
+			default:
+				cannotPlace(key, "it is not a plain absolute path")
 			}
-			dirs = append(dirs, grafanaDetachDir{cluster, id, key, value})
 			continue
-		}
-		if value == "" {
-			continue
-		}
-		location := value
-		state := true // the setting places Grafana's own state
-		switch key {
-		case "database.path":
-			// Taken as the path itself.
-		case "database.url":
-			for _, prefix := range []string{"sqlite3://", "sqlite://"} {
-				location = strings.TrimPrefix(location, prefix)
-			}
-			if strings.Contains(location, "://") {
+		case "database.path", "database.url", "database.connection_string":
+			switch {
+			case read == "":
+				// Unset keeps Grafana's default database below paths.data.
+			case key == "database.url" && grafanaDetachExternalURL(read):
 				// mysql://, postgres:// and friends address an external
 				// database server: there is no local file to protect.
-				continue
-			}
-			location, _, _ = strings.Cut(location, "?")
-		case "database.connection_string":
-			if uri, ok := strings.CutPrefix(location, "file:"); ok {
-				// SQLite decodes the path of a file: URI itself, and reads one
-				// that names an authority from elsewhere.
-				if path, _, _ := strings.Cut(uri, "?"); strings.Contains(path, "%") || strings.HasPrefix(path, "//") {
-					return nil, errors.Errorf("cannot determine cluster %q node %s %s path %q locally: a file: URI with an encoded or remote path is not a plain path; name the file in database.path with `tiup cluster edit-config %s` before detaching", cluster, id, key, value, cluster)
-				}
-				location = uri
-			}
-			location, _, _ = strings.Cut(location, "?")
-		default:
-			state = false
-		}
-		if state && strings.Contains(value, "$") {
-			return nil, errors.Errorf("cannot determine cluster %q node %s %s path %q locally: a configuration expression takes its value from the environment; record a plain absolute path with `tiup cluster edit-config %s` before detaching", cluster, id, key, value, cluster)
-		}
-		if !filepath.IsAbs(location) {
-			if !filepath.IsLocal(location) {
-				return nil, errors.Errorf("cannot determine cluster %q node %s %s path %q locally: a relative path that can resolve outside Grafana's own directories; record an absolute literal path with `tiup cluster edit-config %s` before detaching", cluster, id, key, value, cluster)
+			case plain && absolute:
+				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
+			case key == "database.path" && plain && filepath.IsLocal(read):
+				// Grafana resolves it below paths.data, which is protected
+				// above or left at its default below the deploy directory.
+			default:
+				cannotPlace(key, "it is not a plain path")
 			}
 			continue
 		}
-		if !state {
+		switch {
+		case read == "":
+		case strings.HasSuffix(config[key], `\`):
+			// grafana.ini continues such a value with the next line, which the
+			// round trip above does not have.
+			cannotPlace(key, "it ends in a backslash")
+		case absolute:
 			// Judged as written, since no shell of TiUP's is ever handed it.
 			// The root alone names no place: protecting it would overlap every
 			// directory of the host.
-			if filepath.Clean(location) != "/" {
-				dirs = append(dirs, grafanaDetachDir{cluster, id, key, location})
+			if filepath.Clean(read) != "/" {
+				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
 			}
-			continue
+		case !filepath.IsLocal(read):
+			cannotPlace(key, "it is a relative path that may leave Grafana's directories")
 		}
-		if err := grafanaDetachValidateRecordedPath(cluster, id, key, location); err != nil {
-			return nil, err
-		}
-		dirs = append(dirs, grafanaDetachDir{cluster, id, key, location})
 	}
-	return dirs, nil
+	return dirs, unresolved
+}
+
+// grafanaSettingAsRead returns a Grafana setting as Grafana reads it. TiUP
+// writes the setting into grafana.ini with gopkg.in/ini.v1, and Grafana reads
+// the file with the same library, so the same round trip is made here rather
+// than a guess at what the format does: a value in quotes comes back without
+// them. ok is false when the library cannot take the value.
+func grafanaSettingAsRead(value string) (read string, ok bool) {
+	setting := ini.Empty()
+	setting.Section("section").Key("key").SetValue(value)
+	var written bytes.Buffer
+	if _, err := setting.WriteTo(&written); err != nil {
+		return "", false
+	}
+	parsed, err := ini.Load(written.Bytes())
+	if err != nil {
+		return "", false
+	}
+	return parsed.Section("section").Key("key").Value(), true
+}
+
+// grafanaDetachPlainPath reports whether path is made of letters, digits and
+// the characters / . _ - + = @ only.
+func grafanaDetachPlainPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	for _, r := range path {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune(`/._-+=@`, r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// grafanaDetachExternalURL reports whether value is a URL that addresses a
+// database server elsewhere. A SQLite URL is not one: it names a local file.
+func grafanaDetachExternalURL(value string) bool {
+	scheme, _, found := strings.Cut(value, "://")
+	return found && scheme != "sqlite" && scheme != "sqlite3"
 }
 
 // grafanaDetachMonitoredDirs returns the deploy/data/log directories of the

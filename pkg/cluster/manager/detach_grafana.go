@@ -97,7 +97,8 @@ func (m *Manager) DetachGrafana(name string, nodes []string, skipConfirm bool) e
 	// (and the warnings below); clusterMeta itself is never modified here —
 	// only SaveClusterMeta at the end persists a change.
 	postDetach := postDetachMeta(clusterMeta, targetIDs)
-	if err := validateGrafanaDetachDirs(m.specManager, name, postDetach, targets); err != nil {
+	unresolved, err := validateGrafanaDetachDirs(m.specManager, name, postDetach, targets)
+	if err != nil {
 		return err
 	}
 
@@ -114,6 +115,9 @@ The directory check only covers paths recorded in this local cluster profile; ve
 actual layout, environment overrides, symlinks and mounts yourself.
 Finish all other TiUP changes before proceeding: detach does not lock out concurrent operations.`,
 		color.HiRedString("There is no supported reattach command."))
+	if len(unresolved) > 0 {
+		m.logger.Warnf("%s", grafanaDetachUnresolvedWarning(unresolved))
+	}
 	// A target host that loses its last managed component in the remaining
 	// topology stops receiving monitoring too; its exporters may keep
 	// running without an owner.
@@ -167,6 +171,19 @@ func postDetachMeta(metadata *spec.ClusterMeta, detachIDs []string) *spec.Cluste
 	view := *metadata
 	view.Topology = &topology
 	return &view
+}
+
+// grafanaDetachUnresolvedWarning lists the Grafana settings whose location the
+// directory check could not tell, and what is at stake. It is shown before the
+// confirmation, for the operator to judge: none of them stops the detach.
+func grafanaDetachUnresolvedWarning(unresolved []grafanaDetachUnresolved) string {
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "TiUP cannot tell where %d Grafana setting(s) keep files, and has not checked them:\n", len(unresolved))
+	for _, unplaced := range unresolved {
+		fmt.Fprintf(&msg, "  cluster %q node %s: %s = %q (%s)\n", unplaced.cluster, unplaced.node, unplaced.setting, unplaced.value, unplaced.reason)
+	}
+	msg.WriteString("If one of them names a place inside a directory TiUP manages, a later scale-in, destroy or clean of this profile deletes or overwrites it. Verify them before continuing.")
+	return color.HiYellowString("\n%s", msg.String())
 }
 
 // grafanaDetachFollowUpWarning describes how monitoring behaves after the

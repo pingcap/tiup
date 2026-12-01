@@ -47,7 +47,9 @@ func TestDetachGrafanaCLI(t *testing.T) {
 		args             []string
 		input            string
 		firstGrafanaHost string
+		grafanaConfig    string // settings of the first Grafana, as lines of its topology entry
 		wantIDs          []string
+		wantOutput       string
 		wantError        bool
 		errorText        string
 	}{
@@ -69,6 +71,15 @@ func TestDetachGrafanaCLI(t *testing.T) {
 			args:             []string{"detach-grafana", "test", "-N", "192.0.2.1:3000", "-y"},
 			firstGrafanaHost: "192.0.2.1",
 			wantIDs:          []string{"192.0.2.3:3000"},
+		},
+		{
+			// A setting the directory check cannot place is reported and left
+			// to the operator; with -y there is no question to answer.
+			name:          "setting the directory check cannot place is warned about",
+			args:          []string{"detach-grafana", "test", "-N", "192.0.2.2:3000", "-y"},
+			grafanaConfig: "      config:\n        database.path: /srv/tiup-detach-data/pd%2D2379/grafana.db\n",
+			wantIDs:       []string{"192.0.2.3:3000"},
+			wantOutput:    `TiUP cannot tell where 1 Grafana setting(s) keep files`,
 		},
 		{
 			name:      "missing node flag",
@@ -130,8 +141,8 @@ topology:
     - host: 192.0.2.1
   grafana_servers:
     - host: %s
-    - host: 192.0.2.3
-`, firstGrafanaHost))
+%s    - host: 192.0.2.3
+`, firstGrafanaHost, test.grafanaConfig))
 			require.NoError(t, os.WriteFile(metaPath, metadata, 0o600))
 			invalidKey := filepath.Join(profile, "invalid-proxy-key")
 			require.NoError(t, os.WriteFile(invalidKey, []byte("not an SSH private key"), 0o600))
@@ -155,6 +166,9 @@ topology:
 				}
 			} else {
 				require.NoError(t, commandErr, "%s", output)
+				if test.wantOutput != "" {
+					require.Contains(t, string(output), test.wantOutput)
+				}
 			}
 			require.NotContains(t, string(output), "Input SSH password:")
 			require.NotContains(t, string(output), "Input its passphrase:")
