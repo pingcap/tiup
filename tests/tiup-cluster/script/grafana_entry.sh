@@ -105,11 +105,20 @@ function grafana_entry() (
 
     function grafana_entry_assert_settled() {
         # A refresh that succeeded has dealt with the cleanup it owed. `! grep`
-        # would not fail the script under set -e, so assert explicitly.
-        if grep -q 'pending_grafana_entry_cleanups' "$meta"; then
-            echo "metadata still records a pending Grafana entry cleanup"
-            return 1
-        fi
+        # would not fail the script under set -e, so assert explicitly. Only a
+        # grep that read the metadata and found no record says "none": one that
+        # could not read it fails the assertion.
+        local status=0
+        grep -q 'pending_grafana_entry_cleanups' "$meta" || status=$?
+        case "$status" in
+            0)
+                echo "metadata still records a pending Grafana entry cleanup"
+                return 1
+                ;;
+            1) return 0 ;;
+        esac
+        echo "cannot look for a pending Grafana entry cleanup in $meta (grep exit "$status")"
+        return "$status"
     }
 
     local key_a='{"ip":"n2","port":3000,"deploy_path":"/home/tidb/entry-deploy/grafana-3000"}'
