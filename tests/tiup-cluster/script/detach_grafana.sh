@@ -45,7 +45,16 @@ function detach_grafana() (
             detach_remote "$host" "bash -o pipefail -c 'find /home/tidb/detach-deploy -type f \\( -name \"*.log\" -o -name \"*.log.*\" \\) -print0 | tar --ignore-failed-read --null --verbatim-files-from -czf - -T -'" \
                 > "$failure_dir/$host.logs.tar.gz" 2> "$failure_dir/$host.logs.stderr" || true
         done
-        printf 'Detach failure diagnostics saved in %s\n' "$failure_dir"
+        # The workflow uploads /tiup-cluster/logs once this script has exited.
+        # Put where it is collected what was saved, except the state directory:
+        # its profile can contain test SSH keys.
+        mkdir -p /tiup-cluster/logs
+        for file in "$failure_dir"/*; do
+            [ -e "$file" ] || continue
+            [ "${file##*/}" = state ] && continue
+            cp "$file" /tiup-cluster/logs/
+        done
+        printf 'Detach failure diagnostics saved in %s and copied to /tiup-cluster/logs\n' "$failure_dir"
     }
 
     # Refuse to replace resources from an earlier test. Install the destructive

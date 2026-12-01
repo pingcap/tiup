@@ -120,11 +120,16 @@ Finish all other TiUP changes before proceeding: detach does not lock out concur
 	}
 	// A target host that loses its last managed component in the remaining
 	// topology stops receiving monitoring too; its exporters may keep
-	// running without an owner.
+	// running without an owner. Hosts are told apart as the directory check
+	// tells them, by address, so that two spellings of one machine are one.
 	remainingHosts, _ := getMonitorHosts(postDetach.Topology)
+	remaining := set.NewStringSet()
+	for host := range remainingHosts {
+		remaining.Insert(grafanaDetachHostKey(host))
+	}
 	orphanedHosts := set.NewStringSet()
 	for _, instance := range targets {
-		if _, found := remainingHosts[instance.GetManageHost()]; !found {
+		if !remaining.Exist(grafanaDetachHostKey(instance.GetManageHost())) {
 			orphanedHosts.Insert(instance.GetManageHost())
 		}
 	}
@@ -199,6 +204,10 @@ func grafanaDetachFollowUpWarning(topology *spec.Specification) string {
 	var msg strings.Builder
 	if len(topology.Grafanas) > 0 {
 		fmt.Fprintf(&msg, "%d managed Grafana instance(s) remain; future topology refreshes will use their monitoring entry.\n", len(topology.Grafanas))
+	} else if len(topology.PendingGrafanaEntryCleanups) > 0 {
+		// A scale-in whose PD update failed left a cleanup behind. The next
+		// refresh reads the entry for it and deletes the one it was owed.
+		msg.WriteString("Existing Grafana discovery information is kept as it is, with one exception: the discovery entry of a Grafana instance TiUP removed earlier is still to be cleaned up, which the next topology refresh retries. Other than that, later refreshes do not check, rewrite or recreate the entry while this cluster manages no Grafana. Adding a managed Grafana later replaces it.\n")
 	} else {
 		msg.WriteString("Existing Grafana discovery information is kept as it is: later topology refreshes do not check, rewrite or recreate it while this cluster manages no Grafana. Adding a managed Grafana later replaces it.\n")
 	}

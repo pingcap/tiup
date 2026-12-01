@@ -124,9 +124,13 @@ func TestDetachGrafanaCLI(t *testing.T) {
 			wantError: true,
 		},
 		{
+			// The answer was read at the confirmation: the prompt was shown,
+			// and it is what stopped the command.
 			name:  "confirmation declined",
 			args:  []string{"detach-grafana", "test", "-N", "192.0.2.2:3000"},
 			input: "n\n", wantError: true,
+			wantOutput: "Transfer Grafana management to you? [y/N]",
+			errorText:  "Operation aborted by user (with answer 'n')",
 		},
 		{
 			name: "other command still initializes proxy",
@@ -183,9 +187,9 @@ topology:
 				}
 			} else {
 				require.NoError(t, commandErr, "%s", output)
-				if test.wantOutput != "" {
-					require.Contains(t, string(output), test.wantOutput)
-				}
+			}
+			if test.wantOutput != "" {
+				require.Contains(t, string(output), test.wantOutput)
 			}
 			if test.hidden != "" {
 				require.NotContains(t, string(output), test.hidden)

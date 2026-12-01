@@ -187,6 +187,18 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			// TiUP records must.
 			m.Topology.TiDBServers[0].LogDir = "/home/tidb/log/tidb-4000,../tidb-log"
 		}, want: "absolute literal path"},
+		{name: "gap in a retained data list is refused", modify: func(m *spec.ClusterMeta) {
+			// clean does not skip the empty element: it removes "*" relative
+			// to the remote login home, where a detached Grafana may live.
+			m.Topology.TiKVServers[0].DataDir = "/var/lib/tikv,"
+		}, want: `data directory "/var/lib/tikv,": an empty element in the list`},
+		{name: "gap in a retained log list is refused", modify: func(m *spec.ClusterMeta) {
+			m.Topology.PDServers[0].LogDir = "/home/tidb/log/pd-2379,"
+		}, want: "an empty element in the list"},
+		{name: "detached Grafana at a path with a comma is taken as recorded", modify: func(m *spec.ClusterMeta) {
+			// Its directories are one path each: no operation splits them.
+			m.Topology.Grafanas[0].DeployDir = "/srv/grafana,blue"
+		}},
 		{name: "monitored directory", modify: func(m *spec.ClusterMeta) {
 			m.Topology.MonitoredOptions.DeployDir = "/home/tidb/deploy/grafana-3000/monitor"
 		}, want: "monitored deploy"},
@@ -313,6 +325,12 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
 			m.Topology.Grafanas[0].Config["database.url"] = "sqlite:///home/tidb/data/pd-2379/grafana.db"
 		}, warn: "database.url = (value not shown, as it may hold credentials)"},
+		{name: "SQLite database url in upper case is reported", modify: func(m *spec.ClusterMeta) {
+			// Grafana parses the URL, which does not distinguish SQLITE3 from
+			// sqlite3: a local database, here inside the PD data directory.
+			m.Topology.PDServers[0].DataDir = "/home/tidb/data/pd-2379"
+			m.Topology.Grafanas[0].Config["database.url"] = "SQLITE3:///home/tidb/data/pd-2379/grafana.db"
+		}, warn: "database.url = (value not shown"},
 		{name: "relative database path stays covered", modify: func(m *spec.ClusterMeta) {
 			// Resolves below paths.data (or the working directory), both of
 			// which the deploy or paths.data entries already cover.
@@ -341,6 +359,14 @@ func TestDetachGrafanaDirectorySafety(t *testing.T) {
 			// file can be anywhere.
 			m.Topology.Grafanas[0].Config["database.path"] = "$__env{GRAFANA_DB}"
 		}, warn: `database.path = "$__env{GRAFANA_DB}"`},
+		{name: "paths.data ending in a backslash is reported", modify: func(m *spec.ClusterMeta) {
+			// grafana.ini continues the value with the next line, so the path
+			// read here is not the one Grafana gets.
+			m.Topology.Grafanas[0].Config["paths.data"] = "/srv/grafana-data\\"
+		}, warn: `paths.data = "/srv/grafana-data\\"`},
+		{name: "database path ending in a backslash is reported", modify: func(m *spec.ClusterMeta) {
+			m.Topology.Grafanas[0].Config["database.path"] = "/srv/grafana.db\\"
+		}, warn: `database.path = "/srv/grafana.db\\"`},
 		{name: "database path with a space is reported", modify: func(m *spec.ClusterMeta) {
 			m.Topology.Grafanas[0].Config["database.path"] = "/srv/grafana data/grafana.db"
 		}, warn: `database.path = "/srv/grafana data/grafana.db"`},
@@ -538,4 +564,51 @@ func TestDetachGrafanaMissingTopology(t *testing.T) {
 	path := filepath.Join(m.specManager.Path("test"), "meta.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("user: tidb\ntopology: null\n"), 0o600))
 	require.ErrorContains(t, m.DetachGrafana("test", []string{"n1:3000"}, true), "has no topology")
+}
+
+// TestDetachGrafanaExporterWarningByAddress checks the warning about a host
+// that stops being monitored: hosts are recognised by address, as the
+// directory check recognises them, so two spellings of one machine do not
+// pass for two.
+func TestDetachGrafanaExporterWarningByAddress(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		grafana  string // host of the Grafana to detach
+		tikv     string // host of a TiKV that stays, on the same machine
+		nodes    []string
+		orphaned bool
+	}{
+		{name: "two spellings of one IPv6 machine are one host", grafana: "2001:db8::1", tikv: "2001:db8:0:0:0:0:0:1", nodes: []string{"[2001:db8::1]:3000"}},
+		{name: "a host left without a managed component is reported", grafana: "192.0.2.9", tikv: "192.0.2.1", nodes: []string{"192.0.2.9:3000"}, orphaned: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := newGrafanaDetachTestManager(t)
+			var output bytes.Buffer
+			m.logger.SetStderr(&output)
+			m.logger.SetStdout(&output)
+			metadata := grafanaDetachTestMetadata(t)
+			metadata.Topology.Grafanas[0].Host = test.grafana
+			metadata.Topology.TiKVServers[0].Host = test.tikv
+			require.NoError(t, spec.SaveClusterMeta("test", metadata))
+
+			require.NoError(t, m.DetachGrafana("test", test.nodes, true))
+
+			warned := strings.Contains(output.String(), "will stop managing and monitoring host")
+			require.Equal(t, test.orphaned, warned, "output: %s", output.String())
+		})
+	}
+}
+
+// TestGrafanaDetachFollowUpWarning checks what the handoff says about the
+// discovery entry: that refreshes leave it alone, unless a cleanup an earlier
+// scale-in could not finish is still pending.
+func TestGrafanaDetachFollowUpWarning(t *testing.T) {
+	topology := &spec.Specification{}
+	require.Contains(t, grafanaDetachFollowUpWarning(topology), "do not check, rewrite or recreate it")
+	require.NotContains(t, grafanaDetachFollowUpWarning(topology), "retries")
+
+	topology.PendingGrafanaEntryCleanups = []*spec.GrafanaEntryCleanup{{Host: "removed", Port: 3000, DeployDir: "/srv/grafana-3000"}}
+	warning := grafanaDetachFollowUpWarning(topology)
+	require.Contains(t, warning, "the next topology refresh retries")
+	require.Contains(t, warning, "do not check, rewrite or recreate")
 }
