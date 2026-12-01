@@ -66,10 +66,11 @@ different owner key, update `TIUP_SERVER` and `TIUP_COMP_KEY` together.
    release asset.
 4. `brew-upgrade` runs after a `release` event.
 
-`master` pushes ignore `OWNERS`, `.github/**`, `**.md` and `doc/**`, so an
-OWNERS-only, workflow-only or docs-only merge does not publish a nightly. The
-workflow is not triggered on any other branch; use a `workflow_dispatch` with
-`staging-mirror: true` to exercise it against the staging mirror.
+`master` pushes ignore `OWNERS`, `.github/**`, `**.md`, `doc/**`, `**.html`,
+`CNAME`, `LICENSE` and `embed/templates/examples/**`, so an OWNERS-only,
+workflow-only or docs-only merge does not publish a nightly. No other branch
+triggers the workflow; use `workflow_dispatch` with `staging-mirror: true` to
+exercise it against the staging mirror.
 
 If `TIUP_SERVER` or `TIUP_COMP_KEY` is empty, the `release` job fails before any
 publish; there is no fallback to another mirror or another key.
@@ -103,6 +104,23 @@ secrets correct; check them when you set the environment up or rotate them.
   path does not reject re-publishing a released `vX.Y.Z` either: the component's
   owner can overwrite the archive of an existing version, so treat released
   versions as immutable by convention and never re-publish them.
+
+### Finish a partially published version
+
+The four `release` legs publish component by component, so a leg can stop after
+it already wrote some components. That version then stays on the mirror, and
+neither rollback option above removes it. Finish it instead:
+
+- Re-run only the failed jobs. The failed leg republishes its own components and
+  overwrites the version it had already written; the legs that succeeded are not
+  re-run.
+- A re-run downloads the `build` artifacts instead of rebuilding them, and those
+  artifacts are kept for 14 days. Past that window, re-run all jobs of the same
+  run so `build` recreates them.
+- Do not finish a `release` run with `workflow_dispatch`: a dispatch derives a
+  non-formal version from `git describe` and would publish that one instead of
+  the released `vX.Y.Z`. A `master` push run is reproducible that way only while
+  `master` still points at the commit the run built.
 
 ## Troubleshooting
 
