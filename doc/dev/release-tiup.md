@@ -13,7 +13,7 @@ can only use the pair for the mirror it publishes to:
 | Environment | Trigger | Secrets |
 | --- | --- | --- |
 | `staging` | `workflow_dispatch` with `staging-mirror: true` | `TIUP_SERVER`, `TIUP_COMP_KEY` |
-| `production` | `push` to `master`, `push` to `ci/gh-*`, `release`, `workflow_dispatch` with `staging-mirror: false` | `TIUP_SERVER`, `TIUP_COMP_KEY` |
+| `production` | `push` to `master`, `release`, `workflow_dispatch` with `staging-mirror: false` | `TIUP_SERVER`, `TIUP_COMP_KEY` |
 
 - `TIUP_SERVER` — mirror base URL. Examples: `http://tiup.pingcap.net:8988`
   (staging) and `http://tiup.pingcap.net:8987` (production). A trailing slash is
@@ -66,12 +66,10 @@ different owner key, update `TIUP_SERVER` and `TIUP_COMP_KEY` together.
    release asset.
 4. `brew-upgrade` runs after a `release` event.
 
-Pushes to `ci/gh-*` are routed through `release-tiup-ci`, which calls this
-workflow and repeats most of its filters but does not ignore `.github/**`: a
-workflow-only change on that branch is still published (with a non-formal
-version) so the workflow itself gets exercised, while a docs-only push does not
-run it. `master` pushes ignore `OWNERS`, `.github/**`, `**.md` and `doc/**`; a
-docs-only merge does not publish a nightly.
+`master` pushes ignore `OWNERS`, `.github/**`, `**.md` and `doc/**`, so an
+OWNERS-only, workflow-only or docs-only merge does not publish a nightly. The
+workflow is not triggered on any other branch; use a `workflow_dispatch` with
+`staging-mirror: true` to exercise it against the staging mirror.
 
 If `TIUP_SERVER` or `TIUP_COMP_KEY` is empty, the `release` job fails before any
 publish; there is no fallback to another mirror or another key.
