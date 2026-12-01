@@ -50,6 +50,7 @@ func TestDetachGrafanaCLI(t *testing.T) {
 		grafanaConfig    string // settings of the first Grafana, as lines of its topology entry
 		wantIDs          []string
 		wantOutput       string
+		hidden           string // set in the topology, and expected in no output
 		wantError        bool
 		errorText        string
 	}{
@@ -74,12 +75,16 @@ func TestDetachGrafanaCLI(t *testing.T) {
 		},
 		{
 			// A setting the directory check cannot place is reported and left
-			// to the operator; with -y there is no question to answer.
-			name:          "setting the directory check cannot place is warned about",
-			args:          []string{"detach-grafana", "test", "-N", "192.0.2.2:3000", "-y"},
-			grafanaConfig: "      config:\n        database.path: /srv/tiup-detach-data/pd%2D2379/grafana.db\n",
-			wantIDs:       []string{"192.0.2.3:3000"},
-			wantOutput:    `TiUP cannot tell where 1 Grafana setting(s) keep files`,
+			// to the operator; with -y there is no question to answer. The
+			// value of a connection string holds credentials, and is not shown.
+			name: "setting the directory check cannot place is warned about",
+			args: []string{"detach-grafana", "test", "-N", "192.0.2.2:3000", "-y"},
+			grafanaConfig: "      config:\n" +
+				"        database.path: /srv/tiup-detach-data/pd%2D2379/grafana.db\n" +
+				"        database.connection_string: 'grafana:s3cret@tcp(db.example.com:3306)/grafana'\n",
+			wantIDs:    []string{"192.0.2.3:3000"},
+			wantOutput: "TiUP cannot tell where 2 Grafana setting(s) keep files",
+			hidden:     "s3cret",
 		},
 		{
 			name:      "missing node flag",
@@ -168,6 +173,9 @@ topology:
 				require.NoError(t, commandErr, "%s", output)
 				if test.wantOutput != "" {
 					require.Contains(t, string(output), test.wantOutput)
+				}
+				if test.hidden != "" {
+					require.NotContains(t, string(output), test.hidden)
 				}
 			}
 			require.NotContains(t, string(output), "Input SSH password:")

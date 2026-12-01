@@ -39,7 +39,10 @@ type grafanaDetachDir struct {
 }
 
 // grafanaDetachUnresolved is a Grafana setting whose location the directory
-// check could not tell. It is reported to the operator, who judges it.
+// check could not tell. It is reported to the operator, who judges it. value
+// is what was recorded, left empty for a setting whose value may hold
+// credentials, since the warning shows it: database.url and
+// database.connection_string.
 type grafanaDetachUnresolved struct {
 	cluster string
 	node    string
@@ -256,56 +259,63 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 // A setting is read the way Grafana reads it, from the INI file TiUP writes
 // with the same library (grafanaSettingAsRead), and then:
 //
-//   - Any setting whose value is an absolute path is protected as written,
-//     whether or not it names a location. Protecting one that does not costs
-//     nothing, and a log file or a certificate is covered without listing the
-//     settings that name them.
 //   - paths.* and the database location place Grafana's own state, and are
 //     followed only where the value is a plain path (grafanaDetachPlainPath).
 //     Nothing reads anything into those: not the INI file, not a $ expression,
 //     not the URI SQLite is given for the database. A plain relative
 //     database.path lies below paths.data, and a database url with another
-//     scheme addresses an external database.
-//   - Anything else in those settings, and in any setting a relative path
-//     that escapes or a value that ends in a backslash, is returned as not
-//     told.
+//     scheme addresses an external database. Anything else in those settings
+//     is returned as not placed.
+//   - Any other setting is followed where its value is an absolute path, and
+//     no further. The path is protected whether or not the setting names a
+//     location, which costs nothing and covers a log file or a certificate
+//     without listing settings. The rest of such a setting is left out on
+//     purpose and not reported: most of them hold no location at all, a
+//     password say, and their values are not TiUP's to print.
 //
-// A relative path that stays inside, in any setting but paths.*, gets no
-// entry of its own: TiUP starts Grafana in its deploy directory, with its
-// home path below it (embed/templates/scripts/run_grafana.sh.tpl), which is
-// where such a path resolves.
+// A relative database.path that stays inside gets no entry of its own: TiUP
+// starts Grafana in its deploy directory, with its home path below it
+// (embed/templates/scripts/run_grafana.sh.tpl), which is where such a path
+// resolves.
 //
-// Left out on purpose, and not reported: an expression or a %(name)s
-// reference in any setting other than those above, for most of them name no
-// location at all, a password say; and whatever Grafana takes from its
-// environment or command line, for the unit and the start script TiUP writes
-// provide none. Either means Grafana is started in a way the metadata does
-// not record.
+// Left out as well: whatever Grafana takes from its environment or command
+// line, for the unit and the start script TiUP writes provide none. Either
+// means Grafana is started in a way the metadata does not record.
 func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]grafanaDetachDir, []grafanaDetachUnresolved) {
 	var dirs []grafanaDetachDir
 	var unresolved []grafanaDetachUnresolved
 	cannotPlace := func(key, reason string) {
-		unresolved = append(unresolved, grafanaDetachUnresolved{cluster, id, key, config[key], reason})
+		// The value of a database URL or connection string may hold
+		// credentials, and is not shown.
+		value := config[key]
+		if key == "database.url" || key == "database.connection_string" {
+			value = ""
+		}
+		unresolved = append(unresolved, grafanaDetachUnresolved{cluster, id, key, value, reason})
 	}
 	for _, key := range slices.Sorted(maps.Keys(config)) {
 		read, ok := grafanaSettingAsRead(config[key])
-		if !ok {
-			cannotPlace(key, "grafana.ini cannot hold it as recorded")
-			continue
-		}
-		plain, absolute := grafanaDetachPlainPath(read), filepath.IsAbs(read)
 		switch key {
 		case "paths.data", "paths.logs", "paths.plugins", "paths.provisioning":
+			if !ok {
+				cannotPlace(key, "grafana.ini cannot hold it as recorded")
+				continue
+			}
 			switch {
 			case read == "":
 				// Grafana's default lies below the deploy directory.
-			case plain && absolute:
+			case grafanaDetachPlainPath(read) && filepath.IsAbs(read):
 				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
 			default:
 				cannotPlace(key, "it is not a plain absolute path")
 			}
 			continue
 		case "database.path", "database.url", "database.connection_string":
+			if !ok {
+				cannotPlace(key, "grafana.ini cannot hold it as recorded")
+				continue
+			}
+			plain, absolute := grafanaDetachPlainPath(read), filepath.IsAbs(read)
 			switch {
 			case read == "":
 				// Unset keeps Grafana's default database below paths.data.
@@ -322,21 +332,13 @@ func grafanaDetachConfigDirs(cluster, id string, config map[string]string) ([]gr
 			}
 			continue
 		}
-		switch {
-		case read == "":
-		case strings.HasSuffix(config[key], `\`):
-			// grafana.ini continues such a value with the next line, which the
-			// round trip above does not have.
-			cannotPlace(key, "it ends in a backslash")
-		case absolute:
-			// Judged as written, since no shell of TiUP's is ever handed it.
-			// The root alone names no place: protecting it would overlap every
-			// directory of the host.
-			if filepath.Clean(read) != "/" {
-				dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
-			}
-		case !filepath.IsLocal(read):
-			cannotPlace(key, "it is a relative path that may leave Grafana's directories")
+		// Any other setting: an absolute path is protected as written, since no
+		// shell of TiUP's is ever handed it. The root alone names no place:
+		// protecting it would overlap every directory of the host. A value that
+		// ends in a backslash is continued with the next line of grafana.ini,
+		// which the round trip above does not have, and is not followed.
+		if ok && filepath.IsAbs(read) && filepath.Clean(read) != "/" && !strings.HasSuffix(config[key], `\`) {
+			dirs = append(dirs, grafanaDetachDir{cluster, id, key, read})
 		}
 	}
 	return dirs, unresolved
