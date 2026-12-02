@@ -65,10 +65,10 @@ type GrafanaSpec struct {
 	UseVMAsDatasource bool                 `yaml:"use_vm_as_datasource,omitempty" validate:"use_vm_as_datasource:editable"`
 }
 
-// mergedConfig returns the settings written to grafana.ini: global
+// MergedConfig returns the settings written to grafana.ini: global
 // (server_configs.grafana) overridden by the instance config. global is not
 // modified, it is shared by all Grafana instances.
-func (s *GrafanaSpec) mergedConfig(global map[string]string) map[string]string {
+func (s *GrafanaSpec) MergedConfig(global map[string]string) map[string]string {
 	config := make(map[string]string, len(global)+len(s.Config))
 	maps.Copy(config, global)
 	maps.Copy(config, s.Config)
@@ -319,7 +319,7 @@ func (c *GrafanaComponent) Instances() []Instance {
 // the certificate may not name. The probes send no credentials, so the
 // certificate is not verified, as with the plain HTTP probe.
 func (c *GrafanaComponent) probeTLSConfig(s *GrafanaSpec) *tls.Config {
-	protocol := s.mergedConfig(c.GetGrafanaConfig())["server.protocol"]
+	protocol := s.MergedConfig(c.GetGrafanaConfig())["server.protocol"]
 	if protocol != "https" && protocol != "h2" {
 		return nil
 	}
@@ -385,7 +385,7 @@ func (i *GrafanaInstance) InitConfig(
 		return err
 	}
 
-	err := mergeAdditionalGrafanaConf(fp, spec.mergedConfig(i.topo.GetGrafanaConfig()))
+	err := mergeAdditionalGrafanaConf(fp, spec.MergedConfig(i.topo.GetGrafanaConfig()))
 	if err != nil {
 		return err
 	}
@@ -609,20 +609,6 @@ func (i *GrafanaInstance) ScaleConfig(
 	defer func() { i.topo = s }()
 	i.topo = topo.Merge(i.topo)
 	return i.InitConfig(ctx, e, clusterName, clusterVersion, deployUser, paths)
-}
-
-// GrafanaConfig returns the settings a Grafana instance runs with: the global
-// Grafana settings of its topology, overridden by the instance's own. The map
-// is a new one: the overrides of an instance must not go into the global
-// settings, from where every Grafana the same command handles afterwards would
-// take them for its own.
-func GrafanaConfig(topo Topology, grafana *GrafanaSpec) map[string]string {
-	config := maps.Clone(topo.GetGrafanaConfig())
-	if config == nil {
-		config = make(map[string]string)
-	}
-	maps.Copy(config, grafana.Config)
-	return config
 }
 
 func mergeAdditionalGrafanaConf(source string, addition map[string]string) error {

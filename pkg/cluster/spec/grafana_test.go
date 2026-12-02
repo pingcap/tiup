@@ -660,26 +660,6 @@ func TestClearGrafanaEntryCleanupsKeepsUnknownKeys(t *testing.T) {
 	require.Equal(t, string(addKey("without")), string(cleared))
 }
 
-// TestGrafanaConfigIsTheInstancesOwn checks that the settings a Grafana
-// instance runs with do not leak into the global ones, where every Grafana the
-// same command handles afterwards would take them for its own.
-func TestGrafanaConfigIsTheInstancesOwn(t *testing.T) {
-	global := map[string]string{"paths.data": "/srv/global-data", "log.level": "info"}
-	topo := &Specification{ServerConfigs: ServerConfigs{Grafana: global}}
-	instance := &GrafanaSpec{Host: "first", Port: 3000, Config: map[string]string{"log.level": "debug", "paths.logs": "/srv/first-logs"}}
-
-	config := GrafanaConfig(topo, instance)
-	require.Equal(t, map[string]string{
-		"paths.data": "/srv/global-data", "paths.logs": "/srv/first-logs", "log.level": "debug",
-	}, config)
-	// The next Grafana starts from the global settings, not from these.
-	require.Equal(t, map[string]string{"paths.data": "/srv/global-data", "log.level": "info"}, global)
-	require.Equal(t, map[string]string{"paths.data": "/srv/global-data", "log.level": "info"},
-		GrafanaConfig(topo, &GrafanaSpec{Host: "second", Port: 3000}))
-	// No global settings at all still gives the instance a map to add to.
-	require.Equal(t, map[string]string{"a": "b"}, GrafanaConfig(&Specification{}, &GrafanaSpec{Config: map[string]string{"a": "b"}}))
-}
-
 // TestGrafanaMergedConfig checks that the instance config overrides
 // server_configs.grafana and the shared map is not modified.
 func TestGrafanaMergedConfig(t *testing.T) {
@@ -687,10 +667,10 @@ func TestGrafanaMergedConfig(t *testing.T) {
 	a := &GrafanaSpec{Config: map[string]string{"server.protocol": "https"}}
 	b := &GrafanaSpec{}
 
-	require.Equal(t, map[string]string{"log.level": "info", "server.protocol": "https"}, a.mergedConfig(global))
-	require.Equal(t, map[string]string{"log.level": "info", "server.protocol": "http"}, b.mergedConfig(global))
+	require.Equal(t, map[string]string{"log.level": "info", "server.protocol": "https"}, a.MergedConfig(global))
+	require.Equal(t, map[string]string{"log.level": "info", "server.protocol": "http"}, b.MergedConfig(global))
 	require.Equal(t, map[string]string{"log.level": "info", "server.protocol": "http"}, global)
-	require.Empty(t, b.mergedConfig(nil))
+	require.Empty(t, b.MergedConfig(nil))
 }
 
 // TestGrafanaInitConfigInstanceOverride checks that the instance config of one

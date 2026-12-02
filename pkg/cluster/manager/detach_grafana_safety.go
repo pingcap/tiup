@@ -276,8 +276,8 @@ func grafanaDetachInstanceDirs(cluster string, metadata *spec.ClusterMeta, insta
 	switch instance.ComponentName() {
 	case spec.ComponentGrafana:
 		// What Grafana runs with, as the writer of grafana.ini takes it too.
-		config := spec.GrafanaConfig(metadata.Topology, instance.(*spec.GrafanaInstance).InstanceSpec.(*spec.GrafanaSpec))
-		settings, unplaced := grafanaDetachConfigDirs(cluster, id, config)
+		grafana := instance.(*spec.GrafanaInstance).InstanceSpec.(*spec.GrafanaSpec)
+		settings, unplaced := grafanaDetachConfigDirs(cluster, id, grafana.MergedConfig(metadata.Topology.GetGrafanaConfig()))
 		dirs = append(dirs, settings...)
 		unresolved = append(unresolved, unplaced...)
 	case spec.ComponentTiFlash:
