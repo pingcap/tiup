@@ -549,6 +549,8 @@ func (l *httpMirror) isRetryable(err error) bool {
 		"unexpected EOF",
 		"stream error",
 		"server returned 502 Bad Gateway",
+		"server returned 503 Service Unavailable",
+		"server returned 504 Gateway Timeout",
 	}
 
 	for _, text := range retryableList {
