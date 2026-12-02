@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 	"github.com/pingcap/tiup/pkg/meta"
 	"github.com/pingcap/tiup/pkg/utils"
 	"gopkg.in/ini.v1"
+	"gopkg.in/yaml.v3"
 )
 
 // GrafanaSpec represents the Grafana topology specification in topology.yaml
@@ -63,14 +65,147 @@ type GrafanaSpec struct {
 	UseVMAsDatasource bool                 `yaml:"use_vm_as_datasource,omitempty" validate:"use_vm_as_datasource:editable"`
 }
 
-// mergedConfig returns the settings written to grafana.ini: global
+// MergedConfig returns the settings written to grafana.ini: global
 // (server_configs.grafana) overridden by the instance config. global is not
 // modified, it is shared by all Grafana instances.
-func (s *GrafanaSpec) mergedConfig(global map[string]string) map[string]string {
+func (s *GrafanaSpec) MergedConfig(global map[string]string) map[string]string {
 	config := make(map[string]string, len(global)+len(s.Config))
 	maps.Copy(config, global)
 	maps.Copy(config, s.Config)
 	return config
+}
+
+// GrafanaEntryCleanup records the discovery entry TiUP wrote for a managed
+// Grafana it removed, and that no topology refresh has committed since.
+//
+// The discovery entry is /topology/grafana in PD, where TiDB Dashboard reads
+// the address of the Grafana of a cluster. While TiUP manages a Grafana, every
+// topology refresh writes to it the address and deploy path of one managed
+// instance. The rule for the entry is documented in task.updateGrafanaAndOps.
+//
+// The rule needs the record because, once no Grafana is managed, a refresh
+// must leave the entry alone unless it is the leftover of an instance TiUP
+// removed, and with the instance gone from the metadata nothing else can tell
+// one from the other. The record is therefore kept for exactly as long as the
+// cleanup is owed:
+//
+//   - task.UpdateMeta adds one for every Grafana it removes, before the
+//     refresh that follows runs. That refresh moves the entry to a Grafana
+//     still managed or deletes it. Should it fail or be interrupted, the
+//     entry may stay at the removed instance, and the record is what lets
+//     every later refresh tell that leftover from an entry an operator
+//     maintains. This holds for a removal that leaves a Grafana managed no
+//     less than for the last one.
+//   - A refresh drops the records once it has committed
+//     (task.UpdateTopology.settleGrafanaEntryCleanups, by
+//     ClearGrafanaEntryCleanups), whether it wrote the entry of a Grafana
+//     still managed or deleted the leftover.
+//
+// Between commands, the metadata carries a record only while a cleanup is
+// still owed. Should one outlive its entry after all, because the metadata
+// could not be rewritten or a refresh was cut off once it had committed, the
+// next refresh settles it at the cost of one read of the entry: an entry is
+// deleted only if it is the one recorded, address and deploy path and
+// nothing more, so one written by somebody else in the meantime is left
+// alone, at that address no less than anywhere else, unless it repeats TiUP's
+// entry word for word, as Matches says. The record is a note for TiUP alone, not a managed
+// instance, and carries nothing beyond the entry it stands for.
+type GrafanaEntryCleanup struct {
+	Host      string `yaml:"host,omitempty"`
+	Port      int    `yaml:"port,omitempty"`
+	DeployDir string `yaml:"deploy_dir,omitempty"`
+}
+
+// HostKey returns the canonical form under which recorded hosts are
+// compared: a host written as an IP literal is compared by address — the
+// same IPv6 machine can be spelled compressed or expanded, and an
+// IPv4-mapped literal duplicates its IPv4 form — while any other value
+// keeps the recorded string, since hostname aliases of one machine stay
+// outside what TiUP can resolve locally.
+func HostKey(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return host
+}
+
+// Matches reports whether a discovery entry with the address and the deploy
+// path given was written for the instance this cleanup belongs to, as TiUP
+// writes such an entry: the address says where it runs, the deploy path which
+// installation.
+//
+// An entry that repeats TiUP's in both is that entry as far as TiUP can tell.
+// The installation is removed with the instance, so it takes a Grafana set up
+// at the very same address and path, and an entry written for it by hand with
+// the same content, to be mistaken for the leftover. Telling those apart is
+// not worth its cost, and is not done: it would take the revision of TiUP's
+// own write, which every refresh would have to persist and which is missing
+// after an upgrade, with a match by content as the fallback all the same.
+//
+// What an entry carries besides the address and the deploy path does tell:
+// TiUP writes those two and nothing else, so one with a field more was written
+// by somebody else (task.grafanaEntryPointsAt looks). A missing record, a
+// null left in a damaged metadata, matches nothing.
+func (c *GrafanaEntryCleanup) Matches(ip string, port int, deployDir string) bool {
+	if c == nil {
+		return false
+	}
+	return HostKey(c.Host) == HostKey(ip) && c.Port == port && c.DeployDir == deployDir
+}
+
+// ClearGrafanaEntryCleanups drops the pending entry cleanups from the saved
+// topology of a cluster and leaves the rest of its metadata as it is written.
+//
+// The file is edited as YAML rather than through ClusterMetadata, which decodes
+// and validates the topology: scale-in, scale-out, prune and start run on a
+// topology that fails validation, so that an operator can repair it, and the
+// record of a refresh that has committed is to be dropped on such a cluster as
+// well. Nothing is written when the saved topology carries no record.
+func ClearGrafanaEntryCleanups(clusterName string) error {
+	manager := GetSpecManager()
+	metaFile := manager.Path(clusterName, metaFileName)
+	data, err := os.ReadFile(metaFile)
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return errors.AddStack(err)
+	}
+	if !dropGrafanaEntryCleanups(&document) {
+		return nil
+	}
+	if data, err = yaml.Marshal(&document); err != nil {
+		return errors.AddStack(err)
+	}
+	backupDir := manager.Path(clusterName, BackupDirName)
+	if err := utils.MkdirAll(backupDir, 0755); err != nil {
+		return errors.AddStack(err)
+	}
+	return utils.SaveFileWithBackup(metaFile, data, backupDir)
+}
+
+// dropGrafanaEntryCleanups removes the entry cleanups from the topology of a
+// metadata document, and reports whether it held any.
+func dropGrafanaEntryCleanups(document *yaml.Node) bool {
+	if document.Kind != yaml.DocumentNode || len(document.Content) != 1 ||
+		document.Content[0].Kind != yaml.MappingNode {
+		return false
+	}
+	metadata := document.Content[0]
+	for i := 0; i+1 < len(metadata.Content); i += 2 {
+		key, topology := metadata.Content[i], metadata.Content[i+1]
+		if key.Value != "topology" || topology.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(topology.Content); j += 2 {
+			if topology.Content[j].Value == "pending_grafana_entry_cleanups" {
+				topology.Content = append(topology.Content[:j], topology.Content[j+2:]...)
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Role returns the component role of the instance
@@ -184,7 +319,7 @@ func (c *GrafanaComponent) Instances() []Instance {
 // the certificate may not name. The probes send no credentials, so the
 // certificate is not verified, as with the plain HTTP probe.
 func (c *GrafanaComponent) probeTLSConfig(s *GrafanaSpec) *tls.Config {
-	protocol := s.mergedConfig(c.GetGrafanaConfig())["server.protocol"]
+	protocol := s.MergedConfig(c.GetGrafanaConfig())["server.protocol"]
 	if protocol != "https" && protocol != "h2" {
 		return nil
 	}
@@ -250,7 +385,7 @@ func (i *GrafanaInstance) InitConfig(
 		return err
 	}
 
-	err := mergeAdditionalGrafanaConf(fp, spec.mergedConfig(i.topo.GetGrafanaConfig()))
+	err := mergeAdditionalGrafanaConf(fp, spec.MergedConfig(i.topo.GetGrafanaConfig()))
 	if err != nil {
 		return err
 	}
