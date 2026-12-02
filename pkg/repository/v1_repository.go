@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fatih/color"
@@ -48,9 +49,10 @@ var ErrUnknownVersion = errors.New("unknown version")
 // V1Repository represents a remote repository viewed with the v1 manifest design.
 type V1Repository struct {
 	Options
-	mirror    Mirror
-	local     v1manifest.LocalManifests
-	timestamp *v1manifest.Manifest
+	mirror     Mirror
+	local      v1manifest.LocalManifests
+	timestamp  *v1manifest.Manifest
+	manifestMu sync.Locker
 }
 
 // ComponentSpec describes a component a user would like to have or use.
@@ -77,9 +79,10 @@ func NewV1Repo(mirror Mirror, opts Options, local v1manifest.LocalManifests) *V1
 	}
 
 	repo := &V1Repository{
-		Options: opts,
-		mirror:  mirror,
-		local:   local,
+		Options:    opts,
+		mirror:     mirror,
+		local:      local,
+		manifestMu: &sync.Mutex{},
 	}
 
 	return repo
@@ -90,7 +93,9 @@ const maxRootSize uint = 1024 * 1024
 
 // WithOptions clone a new V1Repository with given options
 func (r *V1Repository) WithOptions(opts Options) Repository {
-	return NewV1Repo(r.Mirror(), opts, r.local)
+	repo := NewV1Repo(r.Mirror(), opts, r.local)
+	repo.manifestMu = r.manifestMu
+	return repo
 }
 
 // Mirror returns Mirror
@@ -212,6 +217,11 @@ func (r *V1Repository) UpdateComponents(specs []ComponentSpec) error {
 
 // ensureManifests ensures that the snapshot, root, and index manifests are up to date and saved in r.local.
 func (r *V1Repository) ensureManifests() error {
+	// A timed-out component update check can still be refreshing the shared root
+	// keys when foreground installation starts reading the manifests.
+	r.manifestMu.Lock()
+	defer r.manifestMu.Unlock()
+
 	defer func(start time.Time) {
 		logprinter.Verbose("Ensure manifests finished in %s", time.Since(start))
 	}(time.Now())
@@ -219,6 +229,8 @@ func (r *V1Repository) ensureManifests() error {
 	// Update snapshot.
 	snapshot, err := r.updateLocalSnapshot()
 	if err != nil {
+		// A retry must reconsider the timestamp that was not committed.
+		r.PurgeTimestamp()
 		return err
 	}
 
@@ -231,75 +243,87 @@ func (r *V1Repository) updateLocalSnapshot() (*v1manifest.Snapshot, error) {
 		logprinter.Verbose("Update local snapshot finished in %s", time.Since(start))
 	}(time.Now())
 
-	timestampChanged, tsManifest, err := r.fetchTimestamp()
-	if v1manifest.IsSignatureError(errors.Cause(err)) || v1manifest.IsExpirationError(errors.Cause(err)) {
-		// The signature is wrong, update our signatures from the root manifest and try again.
-		err = r.updateLocalRoot()
-		if err != nil {
-			return nil, err
-		}
-		timestampChanged, tsManifest, err = r.fetchTimestamp()
-		if err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
-
-	var snapshot v1manifest.Snapshot
-	snapshotManifest, snapshotExists, err := r.local.LoadManifest(&snapshot)
-	if err != nil {
-		return nil, err
-	}
-
-	hash := tsManifest.Signed.(*v1manifest.Timestamp).SnapshotHash()
-	bytes, err := cjson.Marshal(snapshotManifest)
-	if err != nil {
-		return nil, err
-	}
-	hash256 := sha256.Sum256(bytes)
-
-	// TODO: check changed in fetchTimestamp by compared to the raw local snapshot instead of timestamp.
-	snapshotChanged := !snapshotExists || hash.Hashes[v1manifest.SHA256] != hex.EncodeToString(hash256[:])
-
-	if snapshotChanged {
-		manifest, err := r.fetchManifestWithHash(v1manifest.ManifestURLSnapshot, &snapshot, &hash)
-		if err != nil {
-			return nil, err
-		}
-
-		// Persistent the snapshot first and prevent the snapshot.json/timestamp.json inconsistent
-		// 1. timestamp.json is fetched every time
-		// 2. when interrupted after timestamp.json been saved but snapshot.json have not, the snapshot.json is not going to be updated anymore
-		err = r.local.SaveManifest(manifest, v1manifest.ManifestFilenameSnapshot)
-		if err != nil {
-			return nil, err
-		}
-
-		// Update root if needed and restart the update process
-		var oldRoot v1manifest.Root
-		_, _, err = r.local.LoadManifest(&oldRoot)
-		if err != nil {
-			return nil, err
-		}
-		newRootVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version
-
-		if newRootVersion > oldRoot.Version {
-			err := r.updateLocalRoot()
+	for {
+		timestampChanged, tsManifest, err := r.fetchTimestamp()
+		if v1manifest.IsSignatureError(errors.Cause(err)) || v1manifest.IsExpirationError(errors.Cause(err)) {
+			// The signature is wrong, update our signatures from the root manifest and try again.
+			err = r.updateLocalRoot()
 			if err != nil {
 				return nil, err
 			}
-			return r.updateLocalSnapshot()
+			timestampChanged, tsManifest, err = r.fetchTimestamp()
+			if err != nil {
+				return nil, err
+			}
+		} else if err != nil {
+			return nil, err
 		}
-	}
 
-	if timestampChanged {
-		err = r.local.SaveManifest(tsManifest, v1manifest.ManifestFilenameTimestamp)
+		hash := tsManifest.Signed.(*v1manifest.Timestamp).SnapshotHash()
+		snapshot, err := r.loadSnapshot(&hash)
 		if err != nil {
 			return nil, err
 		}
+
+		// A prior refresh may have saved this snapshot before root rotation failed.
+		root, err := r.loadRoot()
+		if err != nil {
+			return nil, err
+		}
+		if requiredVersion := snapshot.Meta[v1manifest.ManifestURLRoot].Version; requiredVersion > root.Version {
+			if err := r.updateLocalRoot(); err != nil {
+				return nil, err
+			}
+			root, err = r.loadRoot()
+			if err != nil {
+				return nil, err
+			}
+			if root.Version < requiredVersion {
+				return nil, errors.Errorf("snapshot requires root version %d, but mirror provided up to version %d", requiredVersion, root.Version)
+			}
+			// The new root may change the timestamp keys. Fetch a fresh timestamp
+			// under the new trust state before selecting its snapshot.
+			r.PurgeTimestamp()
+			continue
+		}
+
+		if timestampChanged {
+			err = r.local.SaveManifest(tsManifest, v1manifest.ManifestFilenameTimestamp)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return snapshot, nil
+	}
+}
+
+// loadSnapshot returns a verified snapshot, fetching and saving it if the
+// local copy does not match the timestamp. Save it before committing the timestamp.
+func (r *V1Repository) loadSnapshot(hash *v1manifest.FileHash) (*v1manifest.Snapshot, error) {
+	var snapshot v1manifest.Snapshot
+	manifest, exists, err := r.local.LoadManifest(&snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		data, err := cjson.Marshal(manifest)
+		if err != nil {
+			return nil, err
+		}
+		hash256 := sha256.Sum256(data)
+		if hash.Hashes[v1manifest.SHA256] == hex.EncodeToString(hash256[:]) {
+			return &snapshot, nil
+		}
 	}
 
+	manifest, err = r.fetchManifestWithHash(v1manifest.ManifestURLSnapshot, &snapshot, hash)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.local.SaveManifest(manifest, v1manifest.ManifestFilenameSnapshot); err != nil {
+		return nil, err
+	}
 	return &snapshot, nil
 }
 
@@ -322,13 +346,19 @@ func (r *V1Repository) updateLocalRoot() error {
 		return err
 	}
 	startVersion := oldRoot.Version
-	keyStore := *r.local.KeyStore()
+	// ReadManifest advances the root keys as it verifies the chain. Keep this
+	// separate from the live keys until the latest root is committed.
+	keyStore := v1manifest.NewKeyStore()
+	rootRole := oldRoot.Roles[v1manifest.ManifestTypeRoot]
+	if err := keyStore.AddKeys(v1manifest.ManifestTypeRoot, rootRole.Threshold, oldRoot.Expires, rootRole.Keys); err != nil {
+		return err
+	}
 
 	var newManifest *v1manifest.Manifest
 	for {
 		var newRoot v1manifest.Root
 		url := FnameWithVersion(v1manifest.ManifestURLRoot, oldRoot.Version+1)
-		nextManifest, err := r.fetchManifestWithKeyStore(url, &newRoot, maxRootSize, &keyStore)
+		nextManifest, err := r.fetchManifestWithKeyStore(url, &newRoot, maxRootSize, keyStore)
 		if err != nil {
 			// Break if we have read the latest version.
 			if errors.Cause(err) == ErrNotFound {
@@ -615,7 +645,11 @@ func (r *V1Repository) fetchManifestWithHash(url string, role v1manifest.ValidMa
 }
 
 func (r *V1Repository) fetchBase(url string, maxSize uint, f func(reader io.Reader) (*v1manifest.Manifest, error)) (*v1manifest.Manifest, error) {
-	reader, err := r.mirror.Fetch(url, int64(maxSize))
+	fetch := r.mirror.Fetch
+	if mirror, ok := r.mirror.(*httpMirror); ok {
+		fetch = mirror.fetchManifest
+	}
+	reader, err := fetch(url, int64(maxSize))
 	if err != nil {
 		return nil, errors.Annotatef(err, "fetch %s from mirror(%s) failed", url, r.mirror.Source())
 	}

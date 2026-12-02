@@ -328,7 +328,7 @@ func (l *httpMirror) Open() error {
 	return nil
 }
 
-func (l *httpMirror) downloadFile(url string, to string, maxSize int64) (io.ReadCloser, error) {
+func (l *httpMirror) downloadFile(url string, to string, maxSize int64, timeout time.Duration) (io.ReadCloser, error) {
 	defer func(start time.Time) {
 		logprinter.Verbose("Download resource %s in %s", url, time.Since(start))
 	}(time.Now())
@@ -348,9 +348,14 @@ func (l *httpMirror) downloadFile(url string, to string, maxSize int64) (io.Read
 	defer cancel()
 
 	client := grab.NewClient()
+	httpClient := client.HTTPClient.(*http.Client)
+	// The client timeout includes response body reads. Unlike canceling the
+	// outer context, it lets the normal completion path wait for grab to close
+	// the response before returning a manifest timeout.
+	httpClient.Timeout = timeout
 
 	// workaround to resolve cdn error "tls: protocol version not supported"
-	client.HTTPClient.(*http.Client).Transport = &http.Transport{
+	httpClient.Transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		// avoid using http/2 by setting non-nil TLSClientConfig
 		TLSClientConfig: &tls.Config{},
@@ -571,7 +576,7 @@ func (l *httpMirror) Download(resource, targetDir string) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		url := l.prepareURL(resource)
 
-		r, err := l.downloadFile(url, tmpFilePath, 0)
+		r, err := l.downloadFile(url, tmpFilePath, 0, 0)
 		if err == nil {
 			if err := r.Close(); err != nil {
 				if l.isRetryable(err) && attempt < maxAttempts {
@@ -630,7 +635,12 @@ func (l *httpMirror) Download(resource, targetDir string) error {
 
 // Fetch implements the Mirror interface
 func (l *httpMirror) Fetch(resource string, maxSize int64) (io.ReadCloser, error) {
-	return l.downloadFile(l.prepareURL(resource), "", maxSize)
+	return l.downloadFile(l.prepareURL(resource), "", maxSize, 0)
+}
+
+func (l *httpMirror) fetchManifest(resource string, maxSize int64) (io.ReadCloser, error) {
+	// Keep manifest refreshes bounded without limiting component archives.
+	return l.downloadFile(l.prepareURL(resource), "", maxSize, 10*time.Second)
 }
 
 // Close implements the Mirror interface
