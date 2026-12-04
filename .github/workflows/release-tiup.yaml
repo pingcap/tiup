@@ -48,13 +48,13 @@ jobs:
           - "arm64"
     steps:
       - name: Check out code into the Go module directory
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.inputs.git-ref || github.event.pull_request.head.sha }}
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: 'go.mod'
         id: go
@@ -182,7 +182,7 @@ jobs:
           ${TIUP_BIN} mirror publish server ${REL_VER} package/server-${REL_VER}-${ARCH}.tar.gz tiup-server --arch ${{ matrix.arch }} --os ${{ matrix.os }} --desc="${server_desc}" --hide --standalone
 
       - name: Upload the all-in-one tarball to GitHub release
-        uses: ncipollo/release-action@v1
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         if: github.event_name == 'release'
         with:
           allowUpdates: true
@@ -199,7 +199,7 @@ jobs:
     needs: release
     steps:
       - name: Check out brew code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         continue-on-error: true
         if: github.event_name == 'release'
         with:
@@ -220,7 +220,7 @@ jobs:
           cat Formula/tiup.rb
 
       - name: Push new homebrew
-        uses: actions-js/push@master
+        uses: actions-js/push@968f4695ca558093eadb24ad83cc5891f47e0cdc # master
         continue-on-error: true
         if: github.event_name == 'release'
         with:
