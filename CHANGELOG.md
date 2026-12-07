@@ -1,5 +1,22 @@
 TiUP Changelog
 
+## [1.17.2] 2026-12-09
+
+### New Features
+
+- `tiup-cluster` support detaching Grafana instances from TiUP management with `tiup cluster detach-grafana` (#2750, @time-and-fate)
+
+### Improvements
+
+- `tiup-server` confine publish writes to the publisher's authorized component paths and require exact archive ownership (#2752, @zanmato1984)
+- `tiup-server` apply explicit access rules when serving static files (#2753, @zanmato1984)
+
+### Fixes
+
+- `tiup-cluster` use the first PD endpoint when generating the standalone TiDB Dashboard command, fixing the failure to connect to PD on clusters with multiple PD nodes (#2740, @mayjiang0203)
+- `tiup-cluster` probe Grafana over the scheme configured in `server.protocol`, fixing the false Down status on HTTPS Grafana and the uptime probe failure on TLS clusters (#2747, @developer-Bushido)
+- `tiup` serialize shared manifest refreshes, fixing "not enough signatures" and "no trusted root" errors when an installation races with root rotation (#2751, @zxh326)
+
 ## [1.17.1] 2026-09-08
 
 ### Fixes
