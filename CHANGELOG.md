@@ -8,8 +8,8 @@ TiUP Changelog
 
 ### Improvements
 
-- `tiup-server` confine publish writes to the publisher's authorized component paths and require exact archive ownership (#2752, @zanmato1984)
-- `tiup-server` apply explicit access rules when serving static files (#2753, @zanmato1984)
+- `tiup`, `tiup-server` confine publish writes to the publisher's authorized component paths, require valid component IDs and regular-file repository entries, and enforce exact archive ownership (#2752, @zanmato1984)
+- `tiup-server` apply explicit static-file access rules and serve only regular files via explicit file URLs; static symlinks, directory listings, and directory indexes are no longer supported (#2753, @zanmato1984)
 
 ### Fixes
 
