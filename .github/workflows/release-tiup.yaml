@@ -31,9 +31,7 @@ on:
 jobs:
   prepare:
     name: Prepare the release
-    # Select the mirror environment and resolve the exact commit, version and
-    # refs. All compilations happen in the build job; the linux/amd64 build also
-    # uploads the publishing driver.
+    # Select the mirror environment and resolve the exact commit, version and refs.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -102,96 +100,12 @@ jobs:
           fi
           echo "REL_VER=$REL_VER" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build ${{ matrix.os }}-${{ matrix.arch }}
-    # The repository builds are network-independent; only the mirror interaction
-    # in the release job needs the self-hosted runner set.
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: prepare
-    strategy:
-      fail-fast: true
-      matrix:
-        os:
-          - "linux"
-          - "darwin"
-        arch:
-          - "amd64"
-          - "arm64"
-    steps:
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          fetch-depth: 1
-
-      - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: 'go.mod'
-
-      - name: Build for ${{ matrix.os }}-${{ matrix.arch }}
-        id: build
-        env:
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-          GITREF: ${{ needs.prepare.outputs.GIT_REF }}
-          STAGING: ${{ needs.prepare.outputs.STAGING }}
-          REL_VER: ${{ needs.prepare.outputs.REL_VER }}
-          actor: ${{ github.actor }}
-          event: ${{ github.event_name }}
-        run: |
-          export GOPATH=${GITHUB_WORKSPACE}/go
-          export PATH=$PATH:$GOPATH/bin
-
-          if [ -n "$STAGING" ]; then
-            export EXTRA_LDFLAGS="-X \"github.com/${{ github.repository }}/pkg/version.TiUPVerName=$STAGING\""
-          fi
-
-          BUILD_FLAGS='-trimpath -mod=readonly -modcacherw -buildvcs=false' make build && \
-          BUILD_FLAGS='-trimpath -mod=readonly -modcacherw -buildvcs=false' make ctl && \
-          echo "Build success."
-
-          checksum_file=checksum.${{ matrix.os }}-${{ matrix.arch }}.txt
-          checksum_header="TiUP $REL_VER (${actor}@${event}) ${{ github.run_id }}"
-          echo ${checksum_header} > ${checksum_file}
-          echo "sha256sum:" >> ${checksum_file}
-          sha256sum bin/* >> ${checksum_file}
-          echo "b2sum:" >> ${checksum_file}
-          b2sum bin/* >> ${checksum_file}
-          cat ${checksum_file}
-
-      # Both artifacts outlive the run so an operator can re-run only the failed
-      # `release` legs: those legs download these files and a re-run never rebuilds
-      # them, so the retention window is the supported retry window.
-      - name: Upload the tiup driver for publishing
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tiup-linux-amd64
-          path: bin/tiup
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload the build output
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tiup-bin-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            bin
-            checksum.${{ matrix.os }}-${{ matrix.arch }}.txt
-          retention-days: 14
-          if-no-files-found: error
-
   release:
-    # Only mirror interaction runs here: the internal TIUP server is reachable
-    # from this runner set. The job downloads the build output and the publishing
-    # driver, fetches root.json from the selected mirror, packages and publishes.
+    # Build and publish from the same workspace. This runner set can reach the
+    # internal TiUP mirror.
     runs-on: arc-runner-set-tiup-release
-    timeout-minutes: 30
-    needs:
-      - prepare
-      - build
+    timeout-minutes: 45
+    needs: prepare
     environment: ${{ needs.prepare.outputs.environment }}
     outputs:
       REL_VER: ${{ needs.prepare.outputs.REL_VER }}
@@ -217,17 +131,60 @@ jobs:
           echo "Publishing to the '${{ needs.prepare.outputs.environment }}' environment"
           echo "Mirror fingerprint: $(printf '%s' "${TIUP_SERVER%/}" | sha256sum | cut -d' ' -f1)"
 
-      - name: Download the build output
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          name: tiup-bin-${{ matrix.os }}-${{ matrix.arch }}
-          path: ${{ github.workspace }}
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
 
-      - name: Download the tiup driver built from this commit
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          name: tiup-linux-amd64
-          path: ${{ runner.temp }}/tiup-bin
+          go-version-file: 'go.mod'
+          # Avoid restoring or saving a remote cache from the release runner.
+          cache: false
+
+      - name: Build for ${{ matrix.os }}-${{ matrix.arch }}
+        id: build
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          GITREF: ${{ needs.prepare.outputs.GIT_REF }}
+          STAGING: ${{ needs.prepare.outputs.STAGING }}
+          REL_VER: ${{ needs.prepare.outputs.REL_VER }}
+          actor: ${{ github.actor }}
+          event: ${{ github.event_name }}
+        run: |
+          export GOPATH=${GITHUB_WORKSPACE}/go
+          export PATH=$PATH:$GOPATH/bin
+
+          if [ -n "$STAGING" ]; then
+            export EXTRA_LDFLAGS="-X \"github.com/${{ github.repository }}/pkg/version.TiUPVerName=$STAGING\""
+          fi
+
+          export BUILD_FLAGS='-trimpath -mod=readonly -modcacherw -buildvcs=false'
+          publisher="$GITHUB_WORKSPACE/bin/tiup"
+          if [[ "$GOOS/$GOARCH" != linux/amd64 ]]; then
+            # The ARC runner is Linux/amd64. Save its native driver before
+            # building the binaries for the matrix target into bin/.
+            GOOS=linux GOARCH=amd64 make tiup
+            publisher="$RUNNER_TEMP/tiup-publisher"
+            mv bin/tiup "$publisher"
+          fi
+          make build
+          make ctl
+          echo "publisher=$publisher" >> "$GITHUB_OUTPUT"
+
+          checksum_file="checksum.$GOOS-$GOARCH.txt"
+          {
+            echo "TiUP $REL_VER ($actor@$event) ${{ github.run_id }}"
+            echo "sha256sum:"
+            sha256sum bin/*
+            echo "b2sum:"
+            b2sum bin/*
+          } > "$checksum_file"
+          cat "$checksum_file"
 
       - name: Package components
         id: packaging
@@ -236,16 +193,16 @@ jobs:
           REL_VER: ${{ needs.prepare.outputs.REL_VER }}
           COMMIT_TIMESTAMP: ${{ needs.prepare.outputs.COMMIT_TIMESTAMP }}
           TIUP_SERVER: ${{ secrets.TIUP_SERVER }}
+          TIUP_PUBLISHER: ${{ steps.build.outputs.publisher }}
         run: |
           TMP_DIR=$(mktemp -d)
           export TIUP_HOME="$TMP_DIR/home"
           echo "TIUP_HOME=$TIUP_HOME" >> "$GITHUB_OUTPUT"
           echo "TIUP_BIN=$TIUP_HOME/bin/tiup" >> "$GITHUB_OUTPUT"
 
-          rm -rf $TIUP_HOME && mkdir -p $TIUP_HOME/{bin,keys}
-          cp "${{ runner.temp }}/tiup-bin/tiup" $TIUP_HOME/bin/tiup
-          chmod 755 $TIUP_HOME/bin/tiup
-          $TIUP_HOME/bin/tiup --version >/dev/null
+          mkdir -p "$TIUP_HOME"/{bin,keys}
+          install -m 755 "$TIUP_PUBLISHER" "$TIUP_HOME/bin/tiup"
+          "$TIUP_HOME/bin/tiup" --version >/dev/null
 
           MIRROR="${TIUP_SERVER%/}"
           curl -fsSL "$MIRROR/root.json" -o $TIUP_HOME/bin/root.json
@@ -253,8 +210,7 @@ jobs:
           mkdir -p package
           cp $TIUP_HOME/bin/root.json bin/root.json
 
-          # Artifact download does not preserve file modes; restore the
-          # executable bits before packaging the binaries.
+          # Normalize executable modes before creating the release archives.
           chmod 755 bin/tiup*
 
           # make tar reproducible
