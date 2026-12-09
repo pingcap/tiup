@@ -31,6 +31,7 @@ import (
 // LocalManifests methods for accessing a store of manifests.
 type LocalManifests interface {
 	// SaveManifest saves a manifest to disk, it will overwrite filename if it exists.
+	// Versioned root manifests are saved without activating their keys.
 	SaveManifest(manifest *Manifest, filename string) error
 	// SaveComponentManifest saves a component manifest to disk, it will overwrite filename if it exists.
 	SaveComponentManifest(manifest *Manifest, filename string) error
@@ -105,7 +106,16 @@ func (ms *FsManifests) SaveManifest(manifest *Manifest, filename string) error {
 	if err != nil {
 		return err
 	}
-	return loadKeys(manifest.Signed, ms.keys)
+	return loadSavedManifestKeys(manifest, filename, ms.keys)
+}
+
+func loadSavedManifestKeys(manifest *Manifest, filename string, keys *KeyStore) error {
+	if manifest.Signed.Base().Ty == ManifestTypeRoot && filename != ManifestFilenameRoot {
+		// Validate all roles in the versioned root without replacing the live
+		// keys. Only saving root.json activates the new trusted root.
+		keys = NewKeyStore()
+	}
+	return loadKeys(manifest.Signed, keys)
 }
 
 // SaveComponentManifest implements LocalManifests.
@@ -316,7 +326,7 @@ func NewMockManifests() *MockManifests {
 func (ms *MockManifests) SaveManifest(manifest *Manifest, filename string) error {
 	ms.Saved = append(ms.Saved, filename)
 	ms.Manifests[filename] = manifest
-	return loadKeys(manifest.Signed, ms.Ks)
+	return loadSavedManifestKeys(manifest, filename, ms.Ks)
 }
 
 // SaveComponentManifest implements LocalManifests.
