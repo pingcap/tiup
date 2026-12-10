@@ -117,12 +117,14 @@ func (m *Manager) editTopo(origTopo spec.Topology, data []byte, opt EditConfigOp
 	decoder.KnownFields(true)
 	err = decoder.Decode(newTopo)
 	if err != nil {
+		// A provided file cannot be fixed interactively, so return the error.
+		if opt.NewTopoFile != "" {
+			return nil, spec.ErrTopologyParseFailed.Wrap(err, "Failed to parse topology file %s", name)
+		}
 		fmt.Print(color.RedString("New topology could not be saved: "))
 		m.logger.Infof("Failed to parse topology file: %v", err)
-		if opt.NewTopoFile == "" {
-			if pass, _ := tui.PromptForConfirmNo("Do you want to continue editing? [Y/n]: "); !pass {
-				return m.editTopo(origTopo, newData, opt, skipConfirm)
-			}
+		if pass, _ := tui.PromptForConfirmNo("Do you want to continue editing? [Y/n]: "); !pass {
+			return m.editTopo(origTopo, newData, opt, skipConfirm)
 		}
 		m.logger.Infof("Nothing changed.")
 		return nil, nil
@@ -130,12 +132,13 @@ func (m *Manager) editTopo(origTopo spec.Topology, data []byte, opt EditConfigOp
 
 	// report error if immutable field has been changed
 	if err := utils.ValidateSpecDiff(origTopo, newTopo); err != nil {
+		if opt.NewTopoFile != "" {
+			return nil, perrs.Annotate(err, "new topology could not be saved")
+		}
 		fmt.Print(color.RedString("New topology could not be saved: "))
 		m.logger.Errorf("%s", err)
-		if opt.NewTopoFile == "" {
-			if pass, _ := tui.PromptForConfirmNo("Do you want to continue editing? [Y/n]: "); !pass {
-				return m.editTopo(origTopo, newData, opt, skipConfirm)
-			}
+		if pass, _ := tui.PromptForConfirmNo("Do you want to continue editing? [Y/n]: "); !pass {
+			return m.editTopo(origTopo, newData, opt, skipConfirm)
 		}
 		m.logger.Infof("Nothing changed.")
 		return nil, nil
