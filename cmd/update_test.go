@@ -75,6 +75,19 @@ func TestCheckTiUPBinaryPath(t *testing.T) {
 		require.Error(t, checkTiUPBinaryPath(env, ext))
 	})
 
+	t.Run("relative TIUP_HOME", func(t *testing.T) {
+		_, home := newTestEnv(t)
+		bin := filepath.Join(home, "bin", "tiup")
+		writeExe(t, bin)
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+		rel, err := filepath.Rel(wd, home)
+		require.NoError(t, err)
+		env := &environment.Environment{}
+		env.SetProfile(localdata.NewProfile(rel, &localdata.TiUPConfig{}))
+		require.NoError(t, checkTiUPBinaryPath(env, bin))
+	})
+
 	t.Run("missing", func(t *testing.T) {
 		env, home := newTestEnv(t)
 		require.Error(t, checkTiUPBinaryPath(env, filepath.Join(home, "bin", "tiup")))

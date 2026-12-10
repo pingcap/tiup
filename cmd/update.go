@@ -78,9 +78,13 @@ latest version. All other flags will be ignored if the flag --self is given.
 				}
 				// The symlink made by `tiup link tiup` is replaced now, a leftover
 				// backup would be a stale binary for `tiup unlink` to restore.
+				// But if the mirror shipped no tiup, nothing was installed and the
+				// deferred rollback brings the old symlink back: keep the backup then.
 				// Optional cleanup: a failure must not trigger the rollback above.
-				if rerr := removeLinkBackup(env); rerr != nil {
-					fmt.Printf("Warning: failed to remove the stale backup of tiup: %v\n", rerr)
+				if !utils.IsNotExist(originFile) {
+					if rerr := removeLinkBackup(env); rerr != nil {
+						fmt.Printf("Warning: failed to remove the stale backup of tiup: %v\n", rerr)
+					}
 				}
 			}
 			if force || all || len(components) > 0 {
@@ -140,15 +144,24 @@ func checkTiUPBinaryPath(env *environment.Environment, execPath string) error {
 		return fmt.Errorf("if you used some external package manager to install TiUP (e.g., brew), try upgrade with that")
 	}
 
-	home, err := filepath.EvalSymlinks(env.LocalPath())
+	// TIUP_HOME may be relative while os.Executable is absolute; make both
+	// absolute first so the resolved paths are comparable.
+	resolve := func(path string) (string, error) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(abs)
+	}
+	home, err := resolve(env.LocalPath())
 	if err != nil {
 		return errExternal()
 	}
-	homeTiUP, err := filepath.EvalSymlinks(env.LocalPath("bin", "tiup"))
+	homeTiUP, err := resolve(env.LocalPath("bin", "tiup"))
 	if err != nil {
 		return errExternal()
 	}
-	realExec, err := filepath.EvalSymlinks(execPath)
+	realExec, err := resolve(execPath)
 	if err != nil {
 		return errExternal()
 	}
