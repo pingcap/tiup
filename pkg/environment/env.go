@@ -292,32 +292,102 @@ func (env *Environment) Link(component string, version utils.Version) error {
 		return err
 	}
 
-	target := env.LocalPath("bin", filepath.Base(binPath))
-	backup := target + ".old"
-	exist := true
-	_, err = os.Stat(target)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return err
-		}
-		exist = false
-	}
-	if exist {
-		if err := os.Rename(target, backup); err != nil {
-			fmt.Printf("Backup of `%s` to `%s` failed.\n", target, backup)
-			return err
-		}
-	}
-
 	fmt.Printf("package %s provides these executables: %s\n", component, filepath.Base(binPath))
+	return linkBinary(component, binPath, env.LocalPath("bin", filepath.Base(binPath)))
+}
 
-	err = os.Symlink(binPath, target)
-	if err != nil {
-		defer func() { _ = os.Rename(backup, target) }()
-	} else {
-		defer func() { _ = os.Remove(backup) }()
+// linkBinary symlinks target to binPath.
+//
+// A regular `tiup` binary at target is kept as target+".old" after linking, so
+// that `tiup unlink tiup` can restore it; otherwise TiUP would be gone. Any
+// other existing target is only a temporary backup, dropped on success and
+// restored on failure.
+func linkBinary(component, binPath, target string) error {
+	backup := target + ".old"
+	fi, err := os.Lstat(target)
+	switch {
+	case os.IsNotExist(err):
+		return os.Symlink(binPath, target)
+	case err != nil:
+		return err
 	}
-	return err
+
+	// An existing symlink (e.g. from a previous `tiup link tiup:<ver>`) must
+	// never replace the persistent backup, so it only uses a temporary path.
+	// An existing backup is never overwritten: it holds the original binary.
+	keep := component == "tiup" && fi.Mode().IsRegular()
+	if keep {
+		if _, err := os.Lstat(backup); err == nil {
+			keep = false
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	moved := backup
+	if !keep {
+		moved = target + ".replaced"
+	}
+	if err := os.Rename(target, moved); err != nil {
+		fmt.Printf("Backup of `%s` to `%s` failed.\n", target, moved)
+		return err
+	}
+	if err := os.Symlink(binPath, target); err != nil {
+		_ = os.Rename(moved, target)
+		return err
+	}
+	if !keep {
+		_ = os.Remove(moved)
+	}
+	return nil
+}
+
+// Unlink removes the symlink created by Link. For `tiup` the binary saved by
+// Link is restored. confirm is called before anything is changed, with
+// restore telling whether a backup will be restored.
+func (env *Environment) Unlink(component string, version utils.Version, confirm func(target string, restore bool) error) error {
+	version, err := env.SelectInstalledVersion(component, version)
+	if err != nil {
+		return err
+	}
+	binPath, err := env.BinaryPath(component, version)
+	if err != nil {
+		return err
+	}
+
+	return unlinkBinary(component, binPath, env.LocalPath("bin", filepath.Base(binPath)), confirm)
+}
+
+func unlinkBinary(component, binPath, target string, confirm func(target string, restore bool) error) error {
+	fi, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if component == "tiup" && fi.Mode()&os.ModeSymlink == 0 {
+		return errors.Errorf("`%s` is not a symlink created by `tiup link`, refuse to remove it", target)
+	}
+
+	backup := target + ".old"
+	restore := false
+	if component == "tiup" {
+		if bfi, err := os.Lstat(backup); err == nil && bfi.Mode().IsRegular() {
+			restore = true
+		}
+	}
+	if err := confirm(target, restore); err != nil {
+		return err
+	}
+
+	if restore {
+		// Rename replaces the symlink atomically, the backup is never lost.
+		return os.Rename(backup, target)
+	}
+	if err := os.Remove(target); err != nil {
+		return err
+	}
+	if component == "tiup" {
+		fmt.Printf("No backup of the previous tiup binary was found, recover it with:\n  cp %s %s\n", binPath, target)
+	}
+	return nil
 }
 
 // ParseCompVersion parses component part from <component>[:version] specification

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pingcap/tiup/pkg/environment"
 	"github.com/pingcap/tiup/pkg/utils"
@@ -75,6 +76,12 @@ latest version. All other flags will be ignored if the flag --self is given.
 				if err != nil {
 					return err
 				}
+				// The symlink made by `tiup link tiup` is replaced now, a leftover
+				// backup would be a stale binary for `tiup unlink` to restore.
+				// Optional cleanup: a failure must not trigger the rollback above.
+				if rerr := removeLinkBackup(env); rerr != nil {
+					fmt.Printf("Warning: failed to remove the stale backup of tiup: %v\n", rerr)
+				}
 			}
 			if force || all || len(components) > 0 {
 				err := updateComponents(env, components, nightly, force)
@@ -105,21 +112,48 @@ func updateComponents(env *environment.Environment, components []string, nightly
 	return env.UpdateComponents(components, nightly, force)
 }
 
+// removeLinkBackup removes the tiup binary backup saved by `tiup link tiup`.
+func removeLinkBackup(env *environment.Environment) error {
+	if err := os.Remove(env.LocalPath("bin", "tiup.old")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // checkTiUPBinary check if TiUP exists in TiUP_HOME
 func checkTiUPBinary(env *environment.Environment) error {
-	tiUPHomePath, _ := filepath.Abs(env.LocalPath("bin", "tiup"))
-
-	realTiUPPath, err := os.Executable()
+	execPath, err := os.Executable()
 	if err != nil {
 		// Ignore the problem that the execution directory cannot be obtained
 		return nil
 	}
-	realTiUPPath, _ = filepath.Abs(realTiUPPath)
+	return checkTiUPBinaryPath(env, execPath)
+}
 
-	if utils.IsNotExist(tiUPHomePath) || tiUPHomePath != realTiUPPath {
-		fmt.Printf("Tiup install directory is: %s\n", filepath.Dir(realTiUPPath))
+// checkTiUPBinaryPath checks that execPath is the TiUP installed in
+// $TIUP_HOME/bin. Symlinks are resolved on both sides so that a link made by
+// `tiup link tiup` into $TIUP_HOME passes, while one pointing elsewhere (e.g.
+// installed by brew) is rejected.
+func checkTiUPBinaryPath(env *environment.Environment, execPath string) error {
+	errExternal := func() error {
+		fmt.Printf("Tiup install directory is: %s\n", filepath.Dir(execPath))
 		return fmt.Errorf("if you used some external package manager to install TiUP (e.g., brew), try upgrade with that")
 	}
 
+	home, err := filepath.EvalSymlinks(env.LocalPath())
+	if err != nil {
+		return errExternal()
+	}
+	homeTiUP, err := filepath.EvalSymlinks(env.LocalPath("bin", "tiup"))
+	if err != nil {
+		return errExternal()
+	}
+	realExec, err := filepath.EvalSymlinks(execPath)
+	if err != nil {
+		return errExternal()
+	}
+	if rel, err := filepath.Rel(home, homeTiUP); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || homeTiUP != realExec {
+		return errExternal()
+	}
 	return nil
 }
