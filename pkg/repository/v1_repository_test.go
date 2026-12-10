@@ -1289,3 +1289,38 @@ func hash(s string) string {
 
 	return hex.EncodeToString(shaWriter.Sum(nil))
 }
+
+func TestUpdateComponentsFailureKeepsCallerTargetDir(t *testing.T) {
+	mirror := MockMirror{Resources: map[string]string{}}
+	local := v1manifest.NewMockManifests()
+	local.RootDir = t.TempDir()
+	priv := setNewRoot(t, local)
+	repo := NewV1Repo(&mirror, Options{GOOS: "plat", GOARCH: "form"}, local)
+
+	index, indexPriv := indexManifest(t)
+	snapshot := snapshotManifest()
+	snapStr := serialize(t, snapshot, priv)
+	ts := timestampManifest()
+	ts.Meta[v1manifest.ManifestURLSnapshot].Hashes[v1manifest.SHA256] = hash(snapStr)
+	indexURL, _, _ := snapshot.VersionedURL(v1manifest.ManifestURLIndex)
+	mirror.Resources[indexURL] = serialize(t, index, priv)
+	mirror.Resources[v1manifest.ManifestURLSnapshot] = snapStr
+	mirror.Resources[v1manifest.ManifestURLTimestamp] = serialize(t, ts, priv)
+	mirror.Resources["/7.foo.json"] = serialize(t, componentManifest(), indexPriv)
+	// The component tarball is deliberately missing: the download fails.
+
+	// Like a linked self-update: the target is a live directory with rollback files.
+	liveDir := t.TempDir()
+	for _, name := range []string{"tiup.tmp", "tiup.old"} {
+		require.NoError(t, os.WriteFile(filepath.Join(liveDir, name), []byte(name), 0o755))
+	}
+	err := repo.UpdateComponents([]ComponentSpec{{ID: "foo", TargetDir: liveDir, Force: true}})
+	require.Error(t, err)
+	require.FileExists(t, filepath.Join(liveDir, "tiup.tmp"))
+	require.FileExists(t, filepath.Join(liveDir, "tiup.old"))
+
+	// Without a caller-supplied dir, the directory created for the install is cleaned.
+	err = repo.UpdateComponents([]ComponentSpec{{ID: "foo", Force: true}})
+	require.Error(t, err)
+	require.NoDirExists(t, filepath.Join(local.RootDir, "components", "foo", "v2.0.1"))
+}

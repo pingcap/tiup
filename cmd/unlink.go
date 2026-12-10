@@ -14,9 +14,6 @@
 package cmd
 
 import (
-	"os"
-	"path/filepath"
-
 	"github.com/pingcap/tiup/pkg/environment"
 	"github.com/pingcap/tiup/pkg/tui"
 	"github.com/spf13/cobra"
@@ -33,19 +30,12 @@ func newUnlinkCmd() *cobra.Command {
 				return cmd.Help()
 			}
 			component, version := environment.ParseCompVersion(args[0])
-			version, err := env.SelectInstalledVersion(component, version)
-			if err != nil {
-				return err
-			}
-			binPath, err := env.BinaryPath(component, version)
-			if err != nil {
-				return err
-			}
-			target := env.LocalPath("bin", filepath.Base(binPath))
-			if err := tui.PromptForConfirmOrAbortError("%s will be removed.\n Do you want to continue? [y/N]:", target); err != nil {
-				return err
-			}
-			return os.Remove(target)
+			return env.Unlink(component, version, func(target string, restore bool) error {
+				if restore {
+					return tui.PromptForConfirmOrAbortError("%s will be removed and the previous binary will be restored from %s.\n Do you want to continue? [y/N]:", target, target+".old")
+				}
+				return tui.PromptForConfirmOrAbortError("%s will be removed.\n Do you want to continue? [y/N]:", target)
+			})
 		},
 	}
 	return cmd

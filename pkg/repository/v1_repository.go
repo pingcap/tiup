@@ -180,16 +180,26 @@ func (r *V1Repository) UpdateComponents(specs []ComponentSpec) error {
 		}
 
 		target := filepath.Join(targetDir, versionItem.URL)
+		// A caller-supplied TargetDir (e.g. the live bin/ directory on self-update)
+		// holds files we did not create, such as the rollback copies tiup.tmp and
+		// tiup.old, so on failure only the downloaded archive may be removed there.
+		cleanup := func() {
+			if spec.TargetDir != "" {
+				_ = os.Remove(target)
+			} else {
+				os.RemoveAll(targetDir)
+			}
+		}
 		err = r.DownloadComponent(versionItem, target)
 		if err != nil {
-			os.RemoveAll(targetDir)
+			cleanup()
 			errs = append(errs, err.Error())
 			continue
 		}
 
 		reader, err := os.Open(target)
 		if err != nil {
-			os.RemoveAll(targetDir)
+			cleanup()
 			errs = append(errs, err.Error())
 			continue
 		}
@@ -198,7 +208,7 @@ func (r *V1Repository) UpdateComponents(specs []ComponentSpec) error {
 		reader.Close()
 
 		if err != nil {
-			os.RemoveAll(targetDir)
+			cleanup()
 			errs = append(errs, err.Error())
 		}
 
