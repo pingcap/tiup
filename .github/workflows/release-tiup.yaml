@@ -101,6 +101,8 @@ jobs:
           echo "REL_VER=$REL_VER" >> "$GITHUB_OUTPUT"
 
   release:
+    permissions:
+      contents: write
     # Build and publish from the same workspace. This runner set can reach the
     # internal TiUP mirror.
     runs-on: arc-runner-set-tiup-release
