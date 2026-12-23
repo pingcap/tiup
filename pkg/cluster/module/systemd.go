@@ -74,7 +74,10 @@ func NewSystemdModule(config SystemdModuleConfig) *SystemdModule {
 		systemctl, strings.ToLower(config.Action), config.Unit)
 
 	if config.CheckActive {
-		cmd = fmt.Sprintf("if [[ $(%s is-active %s) == \"active\" ]]; then %s; fi",
+		// SSH executors wrap sudo commands in a double-quoted bash -c.
+		// Command substitution would run is-active in the login shell, before
+		// daemon-reload and under a different user.
+		cmd = fmt.Sprintf("if %s is-active %s | grep -Fxq active; then %s; fi",
 			systemctl, config.Unit, cmd)
 	}
 
