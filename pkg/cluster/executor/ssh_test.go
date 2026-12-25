@@ -14,11 +14,14 @@
 package executor
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSSHConfigArgs(t *testing.T) {
@@ -60,7 +63,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Passphrase: "tidb",
 			},
 			false,
-			"sshpass -p tidb -P passphrase -p 23 -o ConnectTimeout=60 -i id_rsa",
+			"sshpass -f $DIR/secret-1 -P passphrase -p 23 -o ConnectTimeout=60 -i id_rsa",
 		},
 		{
 			&SSHConfig{
@@ -70,7 +73,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Passphrase: "tidb",
 			},
 			true,
-			"sshpass -p tidb -P passphrase -P 23 -o ConnectTimeout=60 -i id_rsa",
+			"sshpass -f $DIR/secret-1 -P passphrase -P 23 -o ConnectTimeout=60 -i id_rsa",
 		},
 		{
 			&SSHConfig{
@@ -78,7 +81,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Password: "tidb",
 			},
 			true,
-			"sshpass -p tidb -P password -o ConnectTimeout=60",
+			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60",
 		},
 		{
 			&SSHConfig{
@@ -123,13 +126,71 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				},
 			},
 			false,
-			"sshpass -p pass -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -p word -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
+			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -f \"$DIR/secret-2\" -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
 		},
 	}
 
+	// A temporary directory with characters that the shell and ssh treat specially.
+	special := filepath.Join(t.TempDir(), `it's a\'b "$HOME" 100%h`)
+	require.NoError(t, os.Mkdir(special, 0o755))
+
 	e := &NativeSSHExecutor{}
-	for _, tc := range testcases {
-		e.Config = tc.c
-		assert.Equal(t, tc.e, strings.Join(e.configArgs([]string{}, tc.s), " "))
+	for _, tmp := range []string{os.TempDir(), special} {
+		t.Setenv("TMPDIR", tmp)
+		for _, tc := range testcases {
+			e.Config = tc.c
+			secrets := &secretFiles{}
+			args, err := e.configArgs([]string{}, tc.s, secrets)
+			require.NoError(t, err)
+			want := strings.ReplaceAll(tc.e, `"$DIR/secret-2"`, quoteForProxyCommand(filepath.Join(secrets.dir, "secret-2")))
+			want = strings.ReplaceAll(want, "$DIR", secrets.dir)
+			require.Equal(t, want, strings.Join(args, " "))
+			secrets.remove()
+		}
 	}
+}
+
+// Passwords and passphrases reach sshpass in files only the current user can
+// read, never in a process's arguments, and the files are gone afterwards.
+func TestNativeSSHSecretsStayOutOfArguments(t *testing.T) {
+	e := &NativeSSHExecutor{Config: &SSHConfig{
+		Password: "main-secret",
+		Proxy: &SSHConfig{
+			User:       "root",
+			Host:       "proxy1",
+			Port:       222,
+			KeyFile:    "b.id_rsa",
+			Passphrase: "proxy-secret",
+		},
+	}}
+	secrets := &secretFiles{}
+	args, err := e.configArgs([]string{}, false, secrets)
+	require.NoError(t, err)
+	joined := strings.Join(args, " ")
+	require.NotContains(t, joined, "main-secret")
+	require.NotContains(t, joined, "proxy-secret")
+
+	info, err := os.Stat(secrets.dir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	for i, want := range []string{"main-secret", "proxy-secret"} {
+		path := filepath.Join(secrets.dir, fmt.Sprintf("secret-%d", i+1))
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, string(data))
+	}
+
+	secrets.remove()
+	_, err = os.Stat(secrets.dir)
+	require.True(t, os.IsNotExist(err))
+}
+
+func TestQuoteForProxyCommand(t *testing.T) {
+	require.Equal(t, `"/tmp/it's a b"`, quoteForProxyCommand("/tmp/it's a b"))
+	require.Equal(t, `"a\\'b"`, quoteForProxyCommand(`a\'b`))
+	require.Equal(t, "\"\\\"\\$HOME\\`\"", quoteForProxyCommand("\"$HOME`"))
+	require.Equal(t, `"100%%h"`, quoteForProxyCommand("100%h"))
 }
