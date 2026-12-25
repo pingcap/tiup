@@ -318,16 +318,16 @@ func fileLock(path string) *sync.Mutex {
 // e.g., backup meta.yaml as meta-2006-01-02T15:04:05Z07:00.yaml
 // backup the files in the same dir of path if backupDir is empty.
 func SaveFileWithBackup(path string, data []byte, backupDir string) error {
-	return saveFileWithBackup(path, data, backupDir, false)
+	return writeFileWithBackup(path, data, backupDir, false)
 }
 
 // SavePrivateFileWithBackup is SaveFileWithBackup for a secret, such as a
 // private key: only the current user can read the file and its backups.
 func SavePrivateFileWithBackup(path string, data []byte, backupDir string) error {
-	return saveFileWithBackup(path, data, backupDir, true)
+	return writeFileWithBackup(path, data, backupDir, true)
 }
 
-func saveFileWithBackup(path string, data []byte, backupDir string, private bool) error {
+func writeFileWithBackup(path string, data []byte, backupDir string, private bool) error {
 	mode := os.FileMode(0o644)
 	if private {
 		mode = 0o600
