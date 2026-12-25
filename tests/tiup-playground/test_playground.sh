@@ -27,7 +27,10 @@ set +x
     else
         $TEST_DIR/../../bin/tiup-playground "$@"
     fi
+    # Of the command, not of the "set -x" below: a loop waits for it to succeed.
+    local rc=$?
 set -x
+    return $rc
 }
 
 # usage: check_instance_num tidb 1
