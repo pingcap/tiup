@@ -79,6 +79,18 @@ func TestCommandServerRequiresToken(t *testing.T) {
 	require.Equal(t, http.StatusOK, post(p, token))
 }
 
+// The token is only published once the playground itself holds the port, where the command line sends it.
+func TestTokenFollowsListener(t *testing.T) {
+	dir := t.TempDir()
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer other.Close()
+
+	p := NewPlayground(dir, other.Addr().(*net.TCPAddr).Port)
+	require.Error(t, p.listenAndServeHTTP())
+	require.NoFileExists(t, filepath.Join(dir, commandTokenFile))
+}
+
 // The command line finds the port and the token of a running playground in its data directory.
 func TestCommandLineSendsToken(t *testing.T) {
 	saved := dataDir

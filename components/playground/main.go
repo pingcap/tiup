@@ -164,11 +164,6 @@ Examples:
 			if err != nil {
 				return err
 			}
-			// After the port: if that fails, a playground already running here keeps its token.
-			p.commandToken, err = createCommandToken(dataDir)
-			if err != nil {
-				return err
-			}
 
 			env, err := environment.InitEnv(repository.Options{}, repository.MirrorOptions{})
 			if err != nil {

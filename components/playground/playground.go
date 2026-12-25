@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -649,12 +650,19 @@ func (p *Playground) commandAddr() string {
 }
 
 func (p *Playground) listenAndServeHTTP() error {
-	http.HandleFunc("/command", p.commandHandler)
-	srv := &http.Server{
-		Addr:              p.commandAddr(),
-		ReadHeaderTimeout: 5 * time.Second,
+	l, err := net.Listen("tcp", p.commandAddr())
+	if err != nil {
+		return err
 	}
-	return srv.ListenAndServe()
+	// Only now: the command line client sends the token to whatever listens on the port.
+	p.commandToken, err = createCommandToken(p.dataDir)
+	if err != nil {
+		_ = l.Close()
+		return err
+	}
+	http.HandleFunc("/command", p.commandHandler)
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second}
+	return srv.Serve(l)
 }
 
 // decodeCommand reads one command from a request body.
