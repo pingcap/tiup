@@ -15,7 +15,6 @@ package model
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -567,14 +566,23 @@ func verifyRootManifest(oldM *v1manifest.Manifest, newM *v1manifest.Manifest) er
 		return ErrorWrongManifestType
 	}
 
-	payload, err := cjson.Marshal(newM.Signed)
-	if err != nil {
-		return err
+	if newRoot.Roles[v1manifest.ManifestTypeRoot] == nil {
+		return errors.Annotate(ErrorWrongSignature, "new root manifest has no root role")
 	}
-	raw, err := json.Marshal(v1manifest.RawManifest{
-		Signatures: newM.Signatures,
-		Signed:     payload,
-	})
+	// ReadManifest does not expect null entries.
+	for ty, role := range newRoot.Roles {
+		if role == nil {
+			return errors.Annotatef(ErrorWrongSignature, "role %s in the new root manifest is null", ty)
+		}
+		for id, k := range role.Keys {
+			if k == nil {
+				return errors.Annotatef(ErrorWrongSignature, "key %s of role %s in the new root manifest is null", id, ty)
+			}
+		}
+	}
+
+	// The bytes that are stored and that clients verify (FsTxn.WriteManifest).
+	raw, err := cjson.Marshal(newM)
 	if err != nil {
 		return err
 	}

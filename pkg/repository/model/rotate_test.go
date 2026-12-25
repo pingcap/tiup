@@ -109,6 +109,10 @@ func TestVerifyRootManifestRejectsTooFewTrustedSignatures(t *testing.T) {
 	partial := signRoot(t, newTestRoot(t, 2, newKeys), append([]*v1manifest.KeyInfo{trustedKeys[0]}, newKeys...)...)
 	require.Error(t, verifyRootManifest(old, partial))
 
+	// Signed by enough trusted keys, but not by the new root's own keys.
+	onlyTrusted := signRoot(t, newTestRoot(t, 2, newKeys), trustedKeys...)
+	require.Error(t, verifyRootManifest(old, onlyTrusted))
+
 	// A signature whose key ID appears in neither root is ignored, not dereferenced.
 	unknown := signRoot(t, newTestRoot(t, 2, trustedKeys), trustedKeys[:2]...)
 	unknown.Signatures = append(unknown.Signatures, v1manifest.Signature{KeyID: "not-a-key", Sig: "AA=="})
@@ -127,6 +131,31 @@ func TestVerifyRootManifestRejectsKeyWhoseIDDoesNotMatch(t *testing.T) {
 	require.NoError(t, err)
 	role.Keys[keyID(t, genKeys(t, 1)[0])] = pub
 	require.Error(t, verifyRootManifest(old, signRoot(t, bad, trustedKeys...)))
+}
+
+// The bytes that are verified are the bytes that were signed, also for characters that encoding/json escapes.
+func TestVerifyRootManifestKeepsSignedBytes(t *testing.T) {
+	trustedKeys := genKeys(t, 3)
+	old := signRoot(t, newTestRoot(t, 1, trustedKeys), trustedKeys...)
+	root := newTestRoot(t, 2, trustedKeys)
+	root.Roles[v1manifest.ManifestTypeIndex].URL = "/index.json?a=1&b=<2>"
+	require.NoError(t, verifyRootManifest(old, signRoot(t, root, trustedKeys...)))
+}
+
+func TestVerifyRootManifestRejectsNullEntries(t *testing.T) {
+	trustedKeys := genKeys(t, 3)
+	old := signRoot(t, newTestRoot(t, 1, trustedKeys), trustedKeys...)
+	for name, damage := range map[string]func(*v1manifest.Root){
+		"no root role": func(r *v1manifest.Root) { delete(r.Roles, v1manifest.ManifestTypeRoot) },
+		"null role":    func(r *v1manifest.Root) { r.Roles[v1manifest.ManifestTypeIndex] = nil },
+		"null key":     func(r *v1manifest.Root) { r.Roles[v1manifest.ManifestTypeRoot].Keys["null"] = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := newTestRoot(t, 2, trustedKeys)
+			damage(root)
+			require.Error(t, verifyRootManifest(old, signRoot(t, root, trustedKeys...)))
+		})
+	}
 }
 
 func TestVerifyRootManifestRequiresNextVersion(t *testing.T) {
