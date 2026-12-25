@@ -69,8 +69,6 @@ func targetTag() (port int, token string, err error) {
 		token, err = loadCommandToken(dataDir)
 		return port, token, err
 	}
-	err = nil
-
 	var tokenErr error
 	_ = filepath.Walk(filepath.Dir(dataDir), func(path string, info os.FileInfo, err error) error {
 		if port != 0 {
