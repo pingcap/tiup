@@ -232,7 +232,55 @@ func (e *NativeSSHExecutor) prompt(def string) string {
 	return def
 }
 
-func (e *NativeSSHExecutor) configArgs(args []string, isScp bool) []string {
+// secretFiles carries SSH passwords and passphrases to sshpass in files
+// (sshpass -f) instead of on its command line (sshpass -p): a process's
+// arguments are readable by every local user (ps, /proc/<pid>/cmdline) and
+// are also written to the log. The files live in a private temporary
+// directory that remove deletes once the command has finished.
+type secretFiles struct {
+	dir string
+	n   int
+}
+
+// add writes secret to a new file readable only by the current user and
+// returns the file's path.
+func (s *secretFiles) add(secret string) (string, error) {
+	if s.dir == "" {
+		dir, err := os.MkdirTemp("", "tiup-sshpass-") // mode 0700
+		if err != nil {
+			return "", errors.Annotate(err, "create directory for SSH secrets")
+		}
+		s.dir = dir
+	}
+	s.n++
+	path := filepath.Join(s.dir, fmt.Sprintf("secret-%d", s.n))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", errors.Annotate(err, "create SSH secret file")
+	}
+	_, err = f.WriteString(secret)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", errors.Annotate(err, "write SSH secret file")
+	}
+	return path, nil
+}
+
+// remove deletes every file add created.
+func (s *secretFiles) remove() {
+	if s.dir != "" {
+		_ = os.RemoveAll(s.dir)
+	}
+}
+
+// shellQuote quotes s for the shell that ssh runs a ProxyCommand with.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (e *NativeSSHExecutor) configArgs(args []string, isScp bool, secrets *secretFiles) ([]string, error) {
 	if e.Config.Port != 0 && e.Config.Port != 22 {
 		if isScp {
 			args = append(args, "-P", strconv.Itoa(e.Config.Port))
@@ -244,11 +292,19 @@ func (e *NativeSSHExecutor) configArgs(args []string, isScp bool) []string {
 		args = append(args, "-o", fmt.Sprintf("ConnectTimeout=%d", int64(e.Config.Timeout.Seconds())))
 	}
 	if e.Config.Password != "" {
-		args = append([]string{"sshpass", "-p", e.Config.Password, "-P", e.prompt("password")}, args...)
+		path, err := secrets.add(e.Config.Password)
+		if err != nil {
+			return nil, err
+		}
+		args = append([]string{"sshpass", "-f", path, "-P", e.prompt("password")}, args...)
 	} else if e.Config.KeyFile != "" {
 		args = append(args, "-i", e.Config.KeyFile)
 		if e.Config.Passphrase != "" {
-			args = append([]string{"sshpass", "-p", e.Config.Passphrase, "-P", e.prompt("passphrase")}, args...)
+			path, err := secrets.add(e.Config.Passphrase)
+			if err != nil {
+				return nil, err
+			}
+			args = append([]string{"sshpass", "-f", path, "-P", e.prompt("passphrase")}, args...)
 		}
 	}
 
@@ -259,18 +315,26 @@ func (e *NativeSSHExecutor) configArgs(args []string, isScp bool) []string {
 			proxyArgs = append(proxyArgs, "-o", fmt.Sprintf("ConnectTimeout=%d", int64(proxy.Timeout.Seconds())))
 		}
 		if proxy.Password != "" {
-			proxyArgs = append([]string{"sshpass", "-p", proxy.Password, "-P", e.prompt("password")}, proxyArgs...)
+			path, err := secrets.add(proxy.Password)
+			if err != nil {
+				return nil, err
+			}
+			proxyArgs = append([]string{"sshpass", "-f", shellQuote(path), "-P", e.prompt("password")}, proxyArgs...)
 		} else if proxy.KeyFile != "" {
 			proxyArgs = append(proxyArgs, "-i", proxy.KeyFile)
 			if proxy.Passphrase != "" {
-				proxyArgs = append([]string{"sshpass", "-p", proxy.Passphrase, "-P", e.prompt("passphrase")}, proxyArgs...)
+				path, err := secrets.add(proxy.Passphrase)
+				if err != nil {
+					return nil, err
+				}
+				proxyArgs = append([]string{"sshpass", "-f", shellQuote(path), "-P", e.prompt("passphrase")}, proxyArgs...)
 			}
 		}
 		// Don't need to extra quote it, exec.Command will handle it right
 		// ref https://stackoverflow.com/a/26473771/2298986
 		args = append(args, []string{"-o", fmt.Sprintf(`ProxyCommand=%s %s@%s -p %d -W %%h:%%p`, strings.Join(proxyArgs, " "), proxy.User, proxy.Host, proxy.Port)}...)
 	}
-	return args
+	return args, nil
 }
 
 // Execute run the command via SSH, it's not invoking any specific shell by default.
@@ -314,7 +378,12 @@ func (e *NativeSSHExecutor) Execute(ctx context.Context, cmd string, sudo bool, 
 
 	args := []string{ssh, "-o", "StrictHostKeyChecking=no"}
 
-	args = e.configArgs(args, false) // prefix and postfix args
+	secrets := &secretFiles{}
+	defer secrets.remove()
+	args, err := e.configArgs(args, false, secrets) // prefix and postfix args
+	if err != nil {
+		return nil, nil, err
+	}
 	args = append(args, fmt.Sprintf("%s@%s", e.Config.User, e.Config.Host), cmd)
 
 	command := exec.CommandContext(ctx, args[0], args[1:]...)
@@ -324,7 +393,7 @@ func (e *NativeSSHExecutor) Execute(ctx context.Context, cmd string, sudo bool, 
 	command.Stdout = stdout
 	command.Stderr = stderr
 
-	err := command.Run()
+	err = command.Run()
 
 	logfn := zap.L().Info
 	if err != nil {
@@ -380,7 +449,12 @@ func (e *NativeSSHExecutor) Transfer(ctx context.Context, src, dst string, downl
 	if compress {
 		args = append(args, "-C")
 	}
-	args = e.configArgs(args, true) // prefix and postfix args
+	secrets := &secretFiles{}
+	defer secrets.remove()
+	args, err := e.configArgs(args, true, secrets) // prefix and postfix args
+	if err != nil {
+		return err
+	}
 
 	if download {
 		targetPath := filepath.Dir(dst)
@@ -398,7 +472,7 @@ func (e *NativeSSHExecutor) Transfer(ctx context.Context, src, dst string, downl
 	command.Stdout = stdout
 	command.Stderr = stderr
 
-	err := command.Run()
+	err = command.Run()
 
 	logfn := zap.L().Info
 	if err != nil {

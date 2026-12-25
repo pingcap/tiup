@@ -14,6 +14,9 @@
 package executor
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +63,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Passphrase: "tidb",
 			},
 			false,
-			"sshpass -p tidb -P passphrase -p 23 -o ConnectTimeout=60 -i id_rsa",
+			"sshpass -f $DIR/secret-1 -P passphrase -p 23 -o ConnectTimeout=60 -i id_rsa",
 		},
 		{
 			&SSHConfig{
@@ -70,7 +73,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Passphrase: "tidb",
 			},
 			true,
-			"sshpass -p tidb -P passphrase -P 23 -o ConnectTimeout=60 -i id_rsa",
+			"sshpass -f $DIR/secret-1 -P passphrase -P 23 -o ConnectTimeout=60 -i id_rsa",
 		},
 		{
 			&SSHConfig{
@@ -78,7 +81,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				Password: "tidb",
 			},
 			true,
-			"sshpass -p tidb -P password -o ConnectTimeout=60",
+			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60",
 		},
 		{
 			&SSHConfig{
@@ -123,13 +126,64 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				},
 			},
 			false,
-			"sshpass -p pass -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -p word -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
+			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -f '$DIR/secret-2' -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
 		},
 	}
 
 	e := &NativeSSHExecutor{}
 	for _, tc := range testcases {
 		e.Config = tc.c
-		assert.Equal(t, tc.e, strings.Join(e.configArgs([]string{}, tc.s), " "))
+		secrets := &secretFiles{}
+		args, err := e.configArgs([]string{}, tc.s, secrets)
+		assert.NoError(t, err)
+		got := strings.Join(args, " ")
+		if secrets.dir != "" {
+			got = strings.ReplaceAll(got, secrets.dir, "$DIR")
+		}
+		assert.Equal(t, tc.e, got)
+		secrets.remove()
 	}
+}
+
+// Passwords and passphrases reach sshpass in files only the current user can
+// read, never in a process's arguments, and the files are gone afterwards.
+func TestNativeSSHSecretsStayOutOfArguments(t *testing.T) {
+	e := &NativeSSHExecutor{Config: &SSHConfig{
+		Password: "main-secret",
+		Proxy: &SSHConfig{
+			User:       "root",
+			Host:       "proxy1",
+			Port:       222,
+			KeyFile:    "b.id_rsa",
+			Passphrase: "proxy-secret",
+		},
+	}}
+	secrets := &secretFiles{}
+	args, err := e.configArgs([]string{}, false, secrets)
+	assert.NoError(t, err)
+	joined := strings.Join(args, " ")
+	assert.NotContains(t, joined, "main-secret")
+	assert.NotContains(t, joined, "proxy-secret")
+
+	info, err := os.Stat(secrets.dir)
+	assert.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	for i, want := range []string{"main-secret", "proxy-secret"} {
+		path := filepath.Join(secrets.dir, fmt.Sprintf("secret-%d", i+1))
+		info, err := os.Stat(path)
+		assert.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		data, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.Equal(t, want, string(data))
+	}
+
+	secrets.remove()
+	_, err = os.Stat(secrets.dir)
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestShellQuote(t *testing.T) {
+	assert.Equal(t, `'/tmp/a b'`, shellQuote("/tmp/a b"))
+	assert.Equal(t, `'it'\''s'`, shellQuote("it's"))
 }

@@ -32,7 +32,7 @@ func genAndSaveClusterCA(name, tlsPath string) (*crypto.CertificateAuthority, er
 	}
 
 	// save CA private key
-	if err := utils.SaveFileWithBackup(filepath.Join(tlsPath, spec.TLSCAKey), ca.Key.Pem(), ""); err != nil {
+	if err := utils.SavePrivateFileWithBackup(filepath.Join(tlsPath, spec.TLSCAKey), ca.Key.Pem(), ""); err != nil {
 		return nil, perrs.Annotatef(err, "cannot save CA private key for %s", name)
 	}
 

@@ -119,20 +119,31 @@ func SaveKeyInfo(key *KeyInfo, ty, dir string) (string, error) {
 			return "", err
 		}
 	}
+	// A private key is created readable by its owner only, from the start:
+	// creating the file with the default mode and narrowing it afterwards
+	// leaves a moment in which another user can open the file and keep
+	// reading it after the key is written.
+	_, private := key.Value["private"]
+	mkdirAll, dirMode, fileMode := utils.MkdirAll, os.FileMode(0755), os.FileMode(0644)
+	if private {
+		// Not utils.MkdirAll: it adds the parent directory's permissions.
+		mkdirAll, dirMode, fileMode = os.MkdirAll, 0700, 0600
+	}
 	if utils.IsNotExist(dir) {
-		if err := utils.MkdirAll(dir, 0755); err != nil {
+		if err := mkdirAll(dir, dirMode); err != nil {
 			return "", errors.Annotate(err, "create key directory")
 		}
 	}
 
 	pubPath := path.Join(dir, fmt.Sprintf("%s-%s.json", id[:ShortKeyIDLength], ty))
-	f, err := os.Create(pubPath)
+	f, err := os.OpenFile(pubPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
 	if err != nil {
 		return pubPath, err
 	}
 	defer f.Close()
 
-	if _, found := key.Value["private"]; found {
+	if private {
+		// The file may have existed with a wider mode.
 		err = f.Chmod(0600)
 		if err != nil {
 			return pubPath, err
