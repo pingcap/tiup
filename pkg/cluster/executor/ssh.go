@@ -275,8 +275,9 @@ func (s *secretFiles) remove() {
 	}
 }
 
-// shellQuote quotes s for the shell that ssh runs a ProxyCommand with.
-func shellQuote(s string) string {
+// quoteForProxyCommand quotes s for a ProxyCommand: ssh expands the % tokens, then runs it with a shell.
+func quoteForProxyCommand(s string) string {
+	s = strings.ReplaceAll(s, "%", "%%")
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
@@ -319,7 +320,7 @@ func (e *NativeSSHExecutor) configArgs(args []string, isScp bool, secrets *secre
 			if err != nil {
 				return nil, err
 			}
-			proxyArgs = append([]string{"sshpass", "-f", shellQuote(path), "-P", e.prompt("password")}, proxyArgs...)
+			proxyArgs = append([]string{"sshpass", "-f", quoteForProxyCommand(path), "-P", e.prompt("password")}, proxyArgs...)
 		} else if proxy.KeyFile != "" {
 			proxyArgs = append(proxyArgs, "-i", proxy.KeyFile)
 			if proxy.Passphrase != "" {
@@ -327,7 +328,7 @@ func (e *NativeSSHExecutor) configArgs(args []string, isScp bool, secrets *secre
 				if err != nil {
 					return nil, err
 				}
-				proxyArgs = append([]string{"sshpass", "-f", shellQuote(path), "-P", e.prompt("passphrase")}, proxyArgs...)
+				proxyArgs = append([]string{"sshpass", "-f", quoteForProxyCommand(path), "-P", e.prompt("passphrase")}, proxyArgs...)
 			}
 		}
 		// Don't need to extra quote it, exec.Command will handle it right

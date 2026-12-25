@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSSHConfigArgs(t *testing.T) {
@@ -130,18 +130,23 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 		},
 	}
 
+	// A temporary directory with characters that the shell and ssh treat specially.
+	special := filepath.Join(t.TempDir(), "it's 100%h")
+	require.NoError(t, os.Mkdir(special, 0o755))
+
 	e := &NativeSSHExecutor{}
-	for _, tc := range testcases {
-		e.Config = tc.c
-		secrets := &secretFiles{}
-		args, err := e.configArgs([]string{}, tc.s, secrets)
-		assert.NoError(t, err)
-		got := strings.Join(args, " ")
-		if secrets.dir != "" {
-			got = strings.ReplaceAll(got, secrets.dir, "$DIR")
+	for _, tmp := range []string{os.TempDir(), special} {
+		t.Setenv("TMPDIR", tmp)
+		for _, tc := range testcases {
+			e.Config = tc.c
+			secrets := &secretFiles{}
+			args, err := e.configArgs([]string{}, tc.s, secrets)
+			require.NoError(t, err)
+			want := strings.ReplaceAll(tc.e, "'$DIR/secret-2'", quoteForProxyCommand(filepath.Join(secrets.dir, "secret-2")))
+			want = strings.ReplaceAll(want, "$DIR", secrets.dir)
+			require.Equal(t, want, strings.Join(args, " "))
+			secrets.remove()
 		}
-		assert.Equal(t, tc.e, got)
-		secrets.remove()
 	}
 }
 
@@ -160,30 +165,31 @@ func TestNativeSSHSecretsStayOutOfArguments(t *testing.T) {
 	}}
 	secrets := &secretFiles{}
 	args, err := e.configArgs([]string{}, false, secrets)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	joined := strings.Join(args, " ")
-	assert.NotContains(t, joined, "main-secret")
-	assert.NotContains(t, joined, "proxy-secret")
+	require.NotContains(t, joined, "main-secret")
+	require.NotContains(t, joined, "proxy-secret")
 
 	info, err := os.Stat(secrets.dir)
-	assert.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 	for i, want := range []string{"main-secret", "proxy-secret"} {
 		path := filepath.Join(secrets.dir, fmt.Sprintf("secret-%d", i+1))
 		info, err := os.Stat(path)
-		assert.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 		data, err := os.ReadFile(path)
-		assert.NoError(t, err)
-		assert.Equal(t, want, string(data))
+		require.NoError(t, err)
+		require.Equal(t, want, string(data))
 	}
 
 	secrets.remove()
 	_, err = os.Stat(secrets.dir)
-	assert.True(t, os.IsNotExist(err))
+	require.True(t, os.IsNotExist(err))
 }
 
-func TestShellQuote(t *testing.T) {
-	assert.Equal(t, `'/tmp/a b'`, shellQuote("/tmp/a b"))
-	assert.Equal(t, `'it'\''s'`, shellQuote("it's"))
+func TestQuoteForProxyCommand(t *testing.T) {
+	require.Equal(t, `'/tmp/a b'`, quoteForProxyCommand("/tmp/a b"))
+	require.Equal(t, `'it'\''s'`, quoteForProxyCommand("it's"))
+	require.Equal(t, `'100%%h'`, quoteForProxyCommand("100%h"))
 }
