@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -61,6 +62,8 @@ type Playground struct {
 	curSig      int32
 	bootOptions *BootOptions
 	port        int
+	// commandToken is what a request to the command server must carry.
+	commandToken string
 
 	pds              []*instance.PDInstance
 	tsos             []*instance.PDInstance
@@ -654,10 +657,7 @@ func (p *Playground) listenAndServeHTTP() error {
 	return srv.ListenAndServe()
 }
 
-// decodeCommand reads one command from a request body. A command never
-// names the binary to run: the scale-out command line has no option for it,
-// and sanitizeConfig takes the binary from the boot options when BinPath is
-// empty, so a BinPath in the request is dropped.
+// decodeCommand reads one command from a request body.
 func decodeCommand(body io.Reader) (*Command, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxCommandBytes+1))
 	if err != nil {
@@ -671,7 +671,6 @@ func decodeCommand(body io.Reader) (*Command, error) {
 	if err := json.Unmarshal(data, cmd); err != nil {
 		return nil, err
 	}
-	cmd.BinPath = ""
 
 	// Mapping command line component id to internal spec component id.
 	if cmd.ComponentID == "ticdc" {
@@ -683,6 +682,13 @@ func decodeCommand(body io.Reader) (*Command, error) {
 func (p *Playground) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	// A command can start a binary, so it must come from the user who started this playground.
+	token := r.Header.Get(commandTokenHeader)
+	if p.commandToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(p.commandToken)) != 1 {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintln(w, "the request does not carry the command token of this playground")
 		return
 	}
 

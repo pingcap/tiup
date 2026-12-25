@@ -15,9 +15,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tiup/components/playground/instance"
 	"github.com/pingcap/tiup/pkg/cluster/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -27,15 +35,74 @@ func TestCommandServerListensOnLoopbackOnly(t *testing.T) {
 	require.Equal(t, "127.0.0.1:9527", p.commandAddr())
 }
 
-func TestDecodeCommandDropsBinPath(t *testing.T) {
-	cmd, err := decodeCommand(strings.NewReader(
-		`{"CommandType":"scale-out","ComponentID":"tidb","BinPath":"/bin/sh","ConfigPath":"/tmp/tidb.toml"}`))
+// What the scale-out command line sends arrives unchanged, the binary path (--db.binpath) included.
+func TestScaleOutCommandKeepsItsOptions(t *testing.T) {
+	cmds := buildCommands(ScaleOutCommandType, &BootOptions{
+		TiDB: instance.Config{Num: 1, BinPath: "/opt/tidb-server", ConfigPath: "/opt/tidb.toml"},
+	})
+	require.Len(t, cmds, 1)
+	data, err := json.Marshal(cmds[0])
 	require.NoError(t, err)
-	require.Equal(t, ScaleOutCommandType, cmd.CommandType)
-	require.Equal(t, "tidb", cmd.ComponentID)
-	require.Empty(t, cmd.BinPath)
-	// Options the scale-out command line does send are kept.
-	require.Equal(t, "/tmp/tidb.toml", cmd.ConfigPath)
+	cmd, err := decodeCommand(bytes.NewReader(data))
+	require.NoError(t, err)
+	require.Equal(t, cmds[0], *cmd)
+}
+
+func TestCommandServerRequiresToken(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, commandTokenFile)
+	require.NoError(t, os.WriteFile(old, []byte("old"), 0o644))
+	token, err := createCommandToken(dir)
+	require.NoError(t, err)
+	require.NotEqual(t, "old", token)
+	require.Equal(t, token, loadCommandToken(dir))
+	info, err := os.Stat(old)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	post := func(p *Playground, token string) int {
+		r := httptest.NewRequest(http.MethodPost, "/command", strings.NewReader(`{"CommandType":"display"}`))
+		if token != "" {
+			r.Header.Set(commandTokenHeader, token)
+		}
+		w := httptest.NewRecorder()
+		p.commandHandler(w, r)
+		return w.Code
+	}
+	p := NewPlayground(dir, 0)
+	require.Equal(t, http.StatusForbidden, post(p, ""), "a playground without a token obeys nobody")
+	p.commandToken = token
+	require.Equal(t, http.StatusForbidden, post(p, ""))
+	require.Equal(t, http.StatusForbidden, post(p, token+"x"))
+	require.Equal(t, http.StatusOK, post(p, token))
+}
+
+// The command line finds the port and the token of a running playground in its data directory.
+func TestCommandLineSendsToken(t *testing.T) {
+	saved := dataDir
+	defer func() { dataDir = saved }()
+	root := t.TempDir()
+	running := filepath.Join(root, "running")
+	require.NoError(t, os.Mkdir(running, 0o755))
+	token, err := createCommandToken(running)
+	require.NoError(t, err)
+
+	p := NewPlayground(running, 0)
+	p.commandToken = token
+	var codes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		p.commandHandler(rec, r)
+		codes = append(codes, rec.Code)
+	}))
+	defer srv.Close()
+	require.NoError(t, dumpPort(filepath.Join(running, "port"), srv.Listener.Addr().(*net.TCPAddr).Port))
+
+	dataDir = running // --tag running
+	require.NoError(t, display(nil))
+	dataDir = filepath.Join(root, "another") // no tag: the first running playground
+	require.NoError(t, display(nil))
+	require.Equal(t, []int{http.StatusOK, http.StatusOK}, codes)
 }
 
 func TestDecodeCommandMapsTiCDC(t *testing.T) {

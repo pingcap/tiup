@@ -190,7 +190,7 @@ func newDisplay() *cobra.Command {
 }
 
 func scaleIn(pids []int) error {
-	port, err := targetTag()
+	port, token, err := targetTag()
 	if err != nil {
 		return err
 	}
@@ -205,11 +205,11 @@ func scaleIn(pids []int) error {
 	}
 
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	return sendCommandsAndPrintResult(cmds, addr)
+	return sendCommandsAndPrintResult(cmds, addr, token)
 }
 
 func scaleOut(args []string, opt *BootOptions) (num int, err error) {
-	port, err := targetTag()
+	port, token, err := targetTag()
 	if err != nil {
 		return 0, err
 	}
@@ -220,11 +220,11 @@ func scaleOut(args []string, opt *BootOptions) (num int, err error) {
 	}
 
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	return len(cmds), sendCommandsAndPrintResult(cmds, addr)
+	return len(cmds), sendCommandsAndPrintResult(cmds, addr, token)
 }
 
 func display(args []string) error {
-	port, err := targetTag()
+	port, token, err := targetTag()
 	if err != nil {
 		return err
 	}
@@ -233,10 +233,10 @@ func display(args []string) error {
 	}
 
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	return sendCommandsAndPrintResult([]Command{c}, addr)
+	return sendCommandsAndPrintResult([]Command{c}, addr, token)
 }
 
-func sendCommandsAndPrintResult(cmds []Command, addr string) error {
+func sendCommandsAndPrintResult(cmds []Command, addr, token string) error {
 	for _, cmd := range cmds {
 		data, err := json.Marshal(&cmd)
 		if err != nil {
@@ -245,7 +245,13 @@ func sendCommandsAndPrintResult(cmds []Command, addr string) error {
 
 		url := fmt.Sprintf("http://%s/command", addr)
 
-		resp, err := http.Post(url, "application/json", bytes.NewReader(data))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+		if err != nil {
+			return errors.AddStack(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(commandTokenHeader, token)
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return errors.AddStack(err)
 		}

@@ -159,8 +159,14 @@ Examples:
 			}
 
 			port := utils.MustGetFreePort("0.0.0.0", 9527, options.ShOpt.PortOffset)
-			err := dumpPort(filepath.Join(dataDir, "port"), port)
+			// Before the port: a client that finds the port also finds the token.
+			token, err := createCommandToken(dataDir)
+			if err != nil {
+				return err
+			}
+			err = dumpPort(filepath.Join(dataDir, "port"), port)
 			p := NewPlayground(dataDir, port)
+			p.commandToken = token
 			if err != nil {
 				return err
 			}

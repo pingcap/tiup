@@ -14,11 +14,45 @@
 package main
 
 import (
+	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pingcap/errors"
 )
+
+// The command server only obeys requests that carry the token in commandTokenFile, which only the user who started the
+// playground can read.
+const (
+	commandTokenFile   = "command-token"
+	commandTokenHeader = "X-TiUP-Playground-Token"
+)
+
+func createCommandToken(dir string) (string, error) {
+	name := filepath.Join(dir, commandTokenFile)
+	// A new file, so that the mode of an old one does not matter.
+	if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+		return "", errors.AddStack(err)
+	}
+	// Not utils.WriteFile: it adds the permissions of the directory.
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", errors.AddStack(err)
+	}
+	token := rand.Text()
+	_, err = f.WriteString(token)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return token, errors.AddStack(err)
+}
+
+// loadCommandToken returns "" for a playground of an older version, which has no token.
+func loadCommandToken(dir string) string {
+	data, _ := os.ReadFile(filepath.Join(dir, commandTokenFile))
+	return strings.TrimSpace(string(data))
+}
 
 // targetTag find the target playground we want to send the command.
 // first try the tag of current instance, then find the first playground.
@@ -26,10 +60,10 @@ import (
 // note the flowing two instance will use two different tag.
 // 1. tiup playground
 // 2. tiup playground display
-func targetTag() (port int, err error) {
+func targetTag() (port int, token string, err error) {
 	port, err = loadPort(dataDir)
 	if err == nil {
-		return port, nil
+		return port, loadCommandToken(dataDir), nil
 	}
 	err = nil
 
@@ -47,12 +81,14 @@ func targetTag() (port int, err error) {
 			return nil
 		}
 
-		port, _ = loadPort(path)
+		if port, _ = loadPort(path); port != 0 {
+			token = loadCommandToken(path)
+		}
 		return nil
 	})
 
 	if port == 0 {
-		return 0, errors.Errorf("no playground running")
+		return 0, "", errors.Errorf("no playground running")
 	}
 
 	return
