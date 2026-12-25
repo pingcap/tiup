@@ -633,9 +633,51 @@ func (p *Playground) handleCommand(cmd *Command, w io.Writer) error {
 	return nil
 }
 
+// maxCommandBytes bounds a request to the command server.
+const maxCommandBytes = 1 << 20
+
+// commandAddr is where the command server listens. It is the loopback
+// interface only: the command line client only ever connects to 127.0.0.1
+// (command.go). The server also carries the net/http/pprof handlers that
+// main.go registers on http.DefaultServeMux, which must not be reachable
+// from other hosts either.
+func (p *Playground) commandAddr() string {
+	return "127.0.0.1:" + strconv.Itoa(p.port)
+}
+
 func (p *Playground) listenAndServeHTTP() error {
 	http.HandleFunc("/command", p.commandHandler)
-	return http.ListenAndServe(":"+strconv.Itoa(p.port), nil)
+	srv := &http.Server{
+		Addr:              p.commandAddr(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	return srv.ListenAndServe()
+}
+
+// decodeCommand reads one command from a request body. A command never
+// names the binary to run: the scale-out command line has no option for it,
+// and sanitizeConfig takes the binary from the boot options when BinPath is
+// empty, so a BinPath in the request is dropped.
+func decodeCommand(body io.Reader) (*Command, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxCommandBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxCommandBytes {
+		return nil, fmt.Errorf("command larger than %d bytes", maxCommandBytes)
+	}
+
+	cmd := new(Command)
+	if err := json.Unmarshal(data, cmd); err != nil {
+		return nil, err
+	}
+	cmd.BinPath = ""
+
+	// Mapping command line component id to internal spec component id.
+	if cmd.ComponentID == "ticdc" {
+		cmd.ComponentID = spec.ComponentCDC
+	}
+	return cmd, nil
 }
 
 func (p *Playground) commandHandler(w http.ResponseWriter, r *http.Request) {
@@ -644,24 +686,11 @@ func (p *Playground) commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := io.ReadAll(r.Body)
+	cmd, err := decodeCommand(r.Body)
 	if err != nil {
 		w.WriteHeader(403)
 		fmt.Fprintln(w, err)
 		return
-	}
-
-	cmd := new(Command)
-	err = json.Unmarshal(data, cmd)
-	if err != nil {
-		w.WriteHeader(403)
-		fmt.Fprintln(w, err)
-		return
-	}
-
-	// Mapping command line component id to internal spec component id.
-	if cmd.ComponentID == "ticdc" {
-		cmd.ComponentID = spec.ComponentCDC
 	}
 
 	err = p.handleCommand(cmd, w)
