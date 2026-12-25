@@ -126,12 +126,12 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 				},
 			},
 			false,
-			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -f '$DIR/secret-2' -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
+			"sshpass -f $DIR/secret-1 -P password -o ConnectTimeout=60 -o ProxyCommand=sshpass -f \"$DIR/secret-2\" -P password ssh -o ConnectTimeout=10 root@proxy1 -p 222 -W %h:%p",
 		},
 	}
 
 	// A temporary directory with characters that the shell and ssh treat specially.
-	special := filepath.Join(t.TempDir(), "it's 100%h")
+	special := filepath.Join(t.TempDir(), `it's a\'b "$HOME" 100%h`)
 	require.NoError(t, os.Mkdir(special, 0o755))
 
 	e := &NativeSSHExecutor{}
@@ -142,7 +142,7 @@ func TestNativeSSHConfigArgs(t *testing.T) {
 			secrets := &secretFiles{}
 			args, err := e.configArgs([]string{}, tc.s, secrets)
 			require.NoError(t, err)
-			want := strings.ReplaceAll(tc.e, "'$DIR/secret-2'", quoteForProxyCommand(filepath.Join(secrets.dir, "secret-2")))
+			want := strings.ReplaceAll(tc.e, `"$DIR/secret-2"`, quoteForProxyCommand(filepath.Join(secrets.dir, "secret-2")))
 			want = strings.ReplaceAll(want, "$DIR", secrets.dir)
 			require.Equal(t, want, strings.Join(args, " "))
 			secrets.remove()
@@ -189,7 +189,8 @@ func TestNativeSSHSecretsStayOutOfArguments(t *testing.T) {
 }
 
 func TestQuoteForProxyCommand(t *testing.T) {
-	require.Equal(t, `'/tmp/a b'`, quoteForProxyCommand("/tmp/a b"))
-	require.Equal(t, `'it'\''s'`, quoteForProxyCommand("it's"))
-	require.Equal(t, `'100%%h'`, quoteForProxyCommand("100%h"))
+	require.Equal(t, `"/tmp/it's a b"`, quoteForProxyCommand("/tmp/it's a b"))
+	require.Equal(t, `"a\\'b"`, quoteForProxyCommand(`a\'b`))
+	require.Equal(t, "\"\\\"\\$HOME\\`\"", quoteForProxyCommand("\"$HOME`"))
+	require.Equal(t, `"100%%h"`, quoteForProxyCommand("100%h"))
 }

@@ -275,10 +275,12 @@ func (s *secretFiles) remove() {
 	}
 }
 
-// quoteForProxyCommand quotes s for a ProxyCommand: ssh expands the % tokens, then runs it with a shell.
+var proxyCommandEscaper = strings.NewReplacer("%", "%%", `\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`")
+
+// quoteForProxyCommand quotes s for a ProxyCommand: ssh checks its quotes and expands its % tokens, then runs it with a
+// shell. ssh, unlike the shell, reads \' as an escape within single quotes too, so these are double quotes.
 func quoteForProxyCommand(s string) string {
-	s = strings.ReplaceAll(s, "%", "%%")
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return `"` + proxyCommandEscaper.Replace(s) + `"`
 }
 
 func (e *NativeSSHExecutor) configArgs(args []string, isScp bool, secrets *secretFiles) ([]string, error) {
