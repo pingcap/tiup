@@ -49,9 +49,12 @@ func createCommandToken(dir string) (string, error) {
 }
 
 // loadCommandToken returns "" for a playground of an older version, which has no token.
-func loadCommandToken(dir string) string {
-	data, _ := os.ReadFile(filepath.Join(dir, commandTokenFile))
-	return strings.TrimSpace(string(data))
+func loadCommandToken(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, commandTokenFile))
+	if err != nil && !os.IsNotExist(err) {
+		return "", errors.AddStack(err)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // targetTag find the target playground we want to send the command.
@@ -63,10 +66,12 @@ func loadCommandToken(dir string) string {
 func targetTag() (port int, token string, err error) {
 	port, err = loadPort(dataDir)
 	if err == nil {
-		return port, loadCommandToken(dataDir), nil
+		token, err = loadCommandToken(dataDir)
+		return port, token, err
 	}
 	err = nil
 
+	var tokenErr error
 	_ = filepath.Walk(filepath.Dir(dataDir), func(path string, info os.FileInfo, err error) error {
 		if port != 0 {
 			return filepath.SkipDir
@@ -82,7 +87,7 @@ func targetTag() (port int, token string, err error) {
 		}
 
 		if port, _ = loadPort(path); port != 0 {
-			token = loadCommandToken(path)
+			token, tokenErr = loadCommandToken(path)
 		}
 		return nil
 	})
@@ -91,5 +96,5 @@ func targetTag() (port int, token string, err error) {
 		return 0, "", errors.Errorf("no playground running")
 	}
 
-	return
+	return port, token, tokenErr
 }

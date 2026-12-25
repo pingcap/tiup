@@ -261,6 +261,9 @@ func sendCommandsAndPrintResult(cmds []Command, addr, token string) error {
 		if err != nil {
 			return errors.AddStack(err)
 		}
+		if resp.StatusCode != http.StatusOK {
+			return errors.Errorf("the playground rejected the %s command: %s", cmd.CommandType, resp.Status)
+		}
 	}
 
 	return nil

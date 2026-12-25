@@ -55,7 +55,9 @@ func TestCommandServerRequiresToken(t *testing.T) {
 	token, err := createCommandToken(dir)
 	require.NoError(t, err)
 	require.NotEqual(t, "old", token)
-	require.Equal(t, token, loadCommandToken(dir))
+	loaded, err := loadCommandToken(dir)
+	require.NoError(t, err)
+	require.Equal(t, token, loaded)
 	info, err := os.Stat(old)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
@@ -94,6 +96,8 @@ func TestCommandLineSendsToken(t *testing.T) {
 		rec := httptest.NewRecorder()
 		p.commandHandler(rec, r)
 		codes = append(codes, rec.Code)
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
 	}))
 	defer srv.Close()
 	require.NoError(t, dumpPort(filepath.Join(running, "port"), srv.Listener.Addr().(*net.TCPAddr).Port))
@@ -103,6 +107,18 @@ func TestCommandLineSendsToken(t *testing.T) {
 	dataDir = filepath.Join(root, "another") // no tag: the first running playground
 	require.NoError(t, display(nil))
 	require.Equal(t, []int{http.StatusOK, http.StatusOK}, codes)
+
+	// A rejected command is an error and the ones after it are not sent.
+	require.NoError(t, os.Remove(filepath.Join(running, commandTokenFile)))
+	require.ErrorContains(t, scaleIn([]int{1, 2}), "403")
+	require.Equal(t, []int{http.StatusOK, http.StatusOK, http.StatusForbidden}, codes)
+
+	// A token that cannot be read is reported as such; a directory cannot be read as a file.
+	require.NoError(t, os.Mkdir(filepath.Join(running, commandTokenFile), 0o755))
+	for _, dataDir = range []string{running, filepath.Join(root, "another")} {
+		require.ErrorContains(t, display(nil), commandTokenFile)
+	}
+	require.Len(t, codes, 3)
 }
 
 func TestDecodeCommandMapsTiCDC(t *testing.T) {
