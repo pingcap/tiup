@@ -169,6 +169,31 @@ func TestSaveFileWithBackup(t *testing.T) {
 	require.Equal(t, "9", string(data))
 }
 
+func TestSavePrivateFileWithBackup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ca.pem")
+	// An earlier version left the key readable by everyone.
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0644))
+	require.NoError(t, os.Chmod(path, 0644))
+
+	require.NoError(t, SavePrivateFileWithBackup(path, []byte("new"), ""))
+
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	for _, file := range files {
+		info, err := file.Info()
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0600), info.Mode().Perm(), file.Name())
+	}
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(data))
+}
+
 func TestConcurrentSaveFileWithBackup(t *testing.T) {
 	dir := t.TempDir()
 	name := "meta.yaml"
