@@ -14,6 +14,7 @@
 package model
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 
@@ -21,7 +22,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tiup/pkg/repository/store"
 	"github.com/pingcap/tiup/pkg/repository/v1manifest"
-	"github.com/pingcap/tiup/pkg/set"
 	"github.com/pingcap/tiup/pkg/utils"
 	"github.com/pingcap/tiup/pkg/version"
 	"go.uber.org/zap"
@@ -553,33 +553,50 @@ func verifyComponentManifest(owner *v1manifest.Owner, m *v1manifest.Manifest) er
 	return ErrorWrongSignature
 }
 
+// verifyRootManifest applies the rules a client applies when it moves to a
+// new root (v1manifest.ReadManifest): the new root must be signed by a
+// threshold of the root keys that are trusted now, then by a threshold of
+// its own root keys, and every key it lists must hash to its key ID.
+// Signatures are never checked against key material taken only from the
+// submitted manifest.
 func verifyRootManifest(oldM *v1manifest.Manifest, newM *v1manifest.Manifest) error {
-	newRoot := newM.Signed.(*v1manifest.Root)
-	newKeys := set.NewStringSet()
-	payload, err := cjson.Marshal(newM.Signed)
-	if err != nil {
-		return err
+	oldRoot := oldM.Signed.(*v1manifest.Root)
+	newRoot, ok := newM.Signed.(*v1manifest.Root)
+	if !ok {
+		return ErrorWrongManifestType
 	}
-	for _, s := range newM.Signatures {
-		id := s.KeyID
-		k := newRoot.Roles[v1manifest.ManifestTypeRoot].Keys[id]
-		if err := k.Verify(payload, s.Sig); err == nil {
-			newKeys.Insert(s.KeyID)
+
+	if newRoot.Roles[v1manifest.ManifestTypeRoot] == nil {
+		return errors.Annotate(ErrorWrongSignature, "new root manifest has no root role")
+	}
+	// ReadManifest does not expect null entries.
+	for ty, role := range newRoot.Roles {
+		if role == nil {
+			return errors.Annotatef(ErrorWrongSignature, "role %s in the new root manifest is null", ty)
+		}
+		for id, k := range role.Keys {
+			if k == nil {
+				return errors.Annotatef(ErrorWrongSignature, "key %s of role %s in the new root manifest is null", id, ty)
+			}
 		}
 	}
 
-	oldRoot := oldM.Signed.(*v1manifest.Root)
-	oldKeys := set.NewStringSet()
-	for id := range oldRoot.Roles[v1manifest.ManifestTypeRoot].Keys {
-		oldKeys.Insert(id)
+	// The bytes that are stored and that clients verify (FsTxn.WriteManifest).
+	raw, err := cjson.Marshal(newM)
+	if err != nil {
+		return err
 	}
 
-	if len(oldKeys.Intersection(newKeys).Slice()) < int(oldRoot.Roles[v1manifest.ManifestTypeRoot].Threshold) {
-		return errors.Annotatef(ErrorWrongSignature,
-			"need %d valid signatures, only got %d",
-			oldRoot.Roles[v1manifest.ManifestTypeRoot].Threshold,
-			len(oldKeys.Intersection(newKeys).Slice()),
-		)
+	trusted := oldRoot.Roles[v1manifest.ManifestTypeRoot]
+	if trusted == nil {
+		return errors.Annotate(ErrorWrongSignature, "trusted root manifest has no root role")
+	}
+	keys := v1manifest.NewKeyStore()
+	if err := keys.AddKeys(v1manifest.ManifestTypeRoot, trusted.Threshold, oldRoot.Expires, trusted.Keys); err != nil {
+		return err
+	}
+	if _, err := v1manifest.ReadManifest(bytes.NewReader(raw), &v1manifest.Root{}, keys); err != nil {
+		return errors.Annotate(ErrorWrongSignature, err.Error())
 	}
 
 	if newRoot.Version != oldRoot.Version+1 {
